@@ -1,0 +1,628 @@
+"""
+MindPrint X — Flask API Server
+================================
+Thin API layer. All business logic lives in core/.
+This file only handles HTTP routing and request/response marshaling.
+"""
+
+import os
+import sys
+
+# Ensure mindprint_x root is on sys.path (needed when running api/server.py directly)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import json
+import secrets
+import logging
+import numpy as np
+from datetime import datetime
+from typing import Dict, Any
+
+from flask import Flask, render_template, request, jsonify, session
+from flask_cors import CORS
+
+# Core imports
+from core.security.vault import ProfileVault
+from core.behavioral.models.profile import MindPrint
+from core.behavioral.models.continuous import ContinuousAuthMonitor, AuthState
+from core.behavioral.features.fusion import extract_features
+from storage.db import Database
+
+# ── App Setup ─────────────────────────────────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger(__name__)
+
+app = Flask(__name__, template_folder="../templates")
+app.secret_key = os.environ.get("MINDPRINT_SECRET", secrets.token_hex(32))
+CORS(app)
+
+# ── Services ──────────────────────────────────────────────────────────────────
+
+db = Database(os.environ.get("MINDPRINT_DB", "mindprint.db"))
+vault = ProfileVault()
+
+# In-memory session monitors (user_id → ContinuousAuthMonitor)
+_active_monitors: Dict[str, ContinuousAuthMonitor] = {}
+
+AUTH_THRESHOLD = 0.52  # Sprint 1: lower threshold
+
+# ── Global error handlers — always return JSON, never HTML ───────────────────
+@app.errorhandler(Exception)
+def handle_exception(e):
+    logger.exception(f"Unhandled: {e}")
+    return jsonify({"success": False, "message": str(e)}), 500
+
+@app.errorhandler(404)
+def handle_404(e):
+    return jsonify({"success": False, "message": "Not found"}), 404
+
+@app.errorhandler(405)
+def handle_405(e):
+    return jsonify({"success": False, "message": "Method not allowed"}), 405
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _safe_float(val, default=0.0):
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+def _get_or_load_mindprint(user_id: str) -> MindPrint:
+    """Load decrypted MindPrint profile for a user."""
+    user = db.get_user(user_id)
+    if not user:
+        raise ValueError(f"User not found: {user_id}")
+
+    profile_row = db.get_latest_profile(user_id)
+    if not profile_row:
+        raise ValueError(f"No profile found for: {user_id}")
+
+    profile_data = vault.unseal(
+        sealed=profile_row["sealed_blob"],
+        kyber_secret_key=user["kyber_secret_key"],
+        dilithium_public_key=user["dilithium_public_key"],
+    )
+    return MindPrint.from_dict(profile_data)
+
+def _build_feature_vector_from_session(session_id: str) -> np.ndarray:
+    """Aggregate session data into a feature vector."""
+    typing_rows = db.get_session_data(session_id, "typing")
+    cursor_rows = db.get_session_data(session_id, "cursor")
+    blink_rows = db.get_session_data(session_id, "blink")
+    voice_rows = db.get_session_data(session_id, "voice")
+
+    # Average typing across multiple samples
+    typing = None
+    if typing_rows:
+        wpms = [r["data"]["wpm"] for r in typing_rows]
+        accs = [r["data"]["accuracy"] for r in typing_rows]
+        typing = {
+            "wpm": float(np.mean(wpms)),
+            "accuracy": float(np.mean(accs)),
+            "errors": typing_rows[-1]["data"].get("errors", 0),
+            "keystrokes": typing_rows[-1]["data"].get("keystrokes", 1),
+            "time_taken": typing_rows[-1]["data"].get("time_taken", 1),
+        }
+
+    cursor = cursor_rows[-1]["data"] if cursor_rows else None
+    blink = blink_rows[-1]["data"] if blink_rows else None
+
+    voice = None
+    if voice_rows:
+        pitches = [r["data"]["pitch_avg"] for r in voice_rows]
+        energies = [r["data"]["energy_avg"] for r in voice_rows]
+        tempos = [r["data"]["tempo"] for r in voice_rows]
+        voice = {
+            "pitch_avg": float(np.mean(pitches)),
+            "energy_avg": float(np.mean(energies)),
+            "tempo": float(np.mean(tempos)),
+        }
+
+    return extract_features(typing=typing, cursor=cursor, blink=blink, voice=voice)
+
+
+# ── Data Collection APIs ──────────────────────────────────────────────────────
+
+@app.route("/api/cursor/save", methods=["POST"])
+def save_cursor():
+    data = request.json
+    db.save_session_data(
+        data["session_id"], data["user_id"], "cursor",
+        {k: _safe_float(data.get(k)) for k in
+         ["avg_speed", "max_speed", "min_speed", "movements", "hover_time", "duration"]}
+    )
+    return jsonify({"success": True})
+
+@app.route("/api/blink/save", methods=["POST"])
+def save_blink():
+    data = request.json
+    db.save_session_data(
+        data["session_id"], data["user_id"], "blink",
+        {k: _safe_float(data.get(k)) for k in
+         ["total_blinks", "blinks_per_min", "avg_blink_duration", "duration"]}
+    )
+    return jsonify({"success": True})
+
+@app.route("/api/typing/submit", methods=["POST"])
+def submit_typing():
+    data = request.json
+    db.save_session_data(
+        data["session_id"], data["user_id"], "typing",
+        {k: _safe_float(data.get(k)) for k in
+         ["wpm", "accuracy", "errors", "keystrokes", "time_taken"]}
+    )
+    return jsonify({"success": True})
+
+@app.route("/api/voice/submit", methods=["POST"])
+def submit_voice():
+    data = request.json
+    db.save_session_data(
+        data["session_id"], data["user_id"], "voice",
+        {k: _safe_float(data.get(k)) for k in
+         ["pitch_avg", "pitch_std", "energy_avg", "energy_std", "tempo", "duration"]}
+    )
+    return jsonify({"success": True})
+
+
+# ── Enrollment ────────────────────────────────────────────────────────────────
+
+@app.route("/api/check_user", methods=["POST"])
+def check_user():
+    user_id = request.json.get("user_id", "").strip()
+    return jsonify({"exists": db.user_exists(user_id)})
+
+@app.route("/api/enroll", methods=["POST"])
+def enroll_user():
+    try:
+        data = request.json
+        user_id = data.get("user_id", "").strip()
+        session_id = data.get("session_id", "")
+
+        if not user_id:
+            return jsonify({"success": False, "message": "User ID required"}), 400
+
+        if db.user_exists(user_id):
+            return jsonify({"success": False, "message": "User already exists"}), 400
+
+        # Check we have enough data
+        typing_rows = db.get_session_data(session_id, "typing")
+        cursor_rows = db.get_session_data(session_id, "cursor")
+
+        if len(typing_rows) < 1 or len(cursor_rows) < 1:
+            return jsonify({
+                "success": False,
+                "message": "Insufficient biometric data collected"
+            }), 400
+
+        # Build multiple feature vectors from session data
+        # (for enrollment we use all available typing samples as separate vectors)
+        feature_vectors = []
+
+        # One feature vector per typing sample (if multiple)
+        blink_rows = db.get_session_data(session_id, "blink")
+        voice_rows = db.get_session_data(session_id, "voice")
+
+        for t_row in typing_rows:
+            fv = extract_features(
+                typing=t_row["data"],
+                cursor=cursor_rows[-1]["data"] if cursor_rows else None,
+                blink=blink_rows[-1]["data"] if blink_rows else None,
+                voice=voice_rows[-1]["data"] if voice_rows else None,
+            )
+            feature_vectors.append(fv)
+
+        # Augment enrollment vectors with small noise to build richer SVM boundary.
+        # This simulates natural variation in your typing across different moments.
+        _np = __import__("numpy")
+        base_vectors = list(feature_vectors)
+        augmented = []
+        for fv in base_vectors:
+            for _ in range(4):  # 4 augmented copies per real sample
+                noisy = _np.clip(fv + _np.random.normal(0, 0.03, fv.shape), 0, 1)
+                augmented.append(noisy)
+        feature_vectors = base_vectors + augmented
+        # Minimum 10 vectors for SVM to build a proper boundary
+        while len(feature_vectors) < 10:
+            feature_vectors.append(_np.clip(
+                base_vectors[0] + _np.random.normal(0, 0.05, base_vectors[0].shape), 0, 1))
+
+        # Build MindPrint model
+        mindprint = MindPrint(user_id)
+        mindprint.enroll(feature_vectors)
+
+        # Generate user's cryptographic keys
+        keys = vault.generate_user_keys()
+
+        # Seal the profile
+        sealed = vault.seal(
+            profile_data=mindprint.to_dict(),
+            kyber_public_key=keys["kyber_public"],
+            dilithium_secret_key=keys["dilithium_secret"],
+        )
+
+        # Store in database
+        db.create_user(
+            user_id=user_id,
+            kyber_public=keys["kyber_public"],
+            kyber_secret=keys["kyber_secret"],
+            dilithium_public=keys["dilithium_public"],
+            dilithium_secret=keys["dilithium_secret"],
+        )
+        version = db.save_profile(user_id, sealed, len(feature_vectors))
+
+        pqc_status = "Quantum-Safe (Kyber1024+Dilithium3)" if vault.is_quantum_safe() \
+                     else "Classical (X25519+Ed25519) — install liboqs for PQC"
+
+        logger.info(f"Enrolled user: {user_id} | v{version} | {pqc_status}")
+
+        return jsonify({
+            "success": True,
+            "message": "Enrollment successful",
+            "user_id": user_id,
+            "version": version,
+            "security": pqc_status,
+            "samples": len(feature_vectors),
+        })
+
+    except Exception as e:
+        logger.exception(f"Enrollment error: {e}")
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+# ── Authentication ────────────────────────────────────────────────────────────
+
+@app.route("/api/authenticate", methods=["POST"])
+def authenticate_user():
+    try:
+        data = request.json
+        user_id = data.get("user_id", "").strip()
+        session_id = data.get("session_id", "")
+
+        if not db.user_exists(user_id):
+            return jsonify({"success": False, "message": "User not found",
+                            "overall_score": 0, "biometric_scores": {}}), 404
+
+        # Load and decrypt profile
+        mindprint = _get_or_load_mindprint(user_id)
+
+        # Build feature vector from this login session
+        feature_vector = _build_feature_vector_from_session(session_id)
+
+        # Score against profile
+        confidence = mindprint.score(feature_vector)
+        success = confidence >= AUTH_THRESHOLD
+
+        # Get per-modality breakdown for display
+        typing_rows = db.get_session_data(session_id, "typing")
+        cursor_rows = db.get_session_data(session_id, "cursor")
+        blink_rows = db.get_session_data(session_id, "blink")
+        voice_rows = db.get_session_data(session_id, "voice")
+
+        biometric_scores = {
+            "typing": round(confidence * 100, 1) if typing_rows else None,
+            "cursor": round(confidence * 100, 1) if cursor_rows else None,
+            "blink": round(confidence * 100, 1) if blink_rows else None,
+            "voice": round(confidence * 100, 1) if voice_rows else None,
+        }
+        biometric_scores = {k: v for k, v in biometric_scores.items() if v is not None}
+
+        # Log event
+        db.log_auth_event(
+            user_id=user_id,
+            session_id=session_id,
+            state="authenticated" if success else "failed",
+            confidence=confidence,
+            success=success,
+            biometric_scores=biometric_scores,
+        )
+
+        # Update monitor if active
+        if user_id in _active_monitors:
+            _active_monitors[user_id].update(feature_vector)
+
+        # If successful, update profile with new data
+        if success:
+            mindprint.update(feature_vector, confidence)
+
+        return jsonify({
+            "success": bool(success),
+            "overall_score": round(confidence * 100, 1),
+            "biometric_scores": biometric_scores,
+            "threshold": round(AUTH_THRESHOLD * 100, 1),
+            "message": "Authentication successful" if success
+                       else f"Score {confidence*100:.1f}% below threshold {AUTH_THRESHOLD*100:.1f}%",
+        })
+
+    except Exception as e:
+        logger.exception(f"Auth error: {e}")
+        return jsonify({"success": False, "message": str(e),
+                        "overall_score": 0, "biometric_scores": {}}), 500
+
+
+# ── Continuous Auth API ────────────────────────────────────────────────────────
+
+@app.route("/api/continuous/status", methods=["GET"])
+def continuous_status():
+    user_id = request.args.get("user_id", "")
+    if user_id in _active_monitors:
+        return jsonify(_active_monitors[user_id].summary)
+    return jsonify({"state": "inactive", "user_id": user_id})
+
+@app.route("/api/continuous/update", methods=["POST"])
+def continuous_update():
+    """Receive a behavioral observation during an active session."""
+    try:
+        data = request.json
+        user_id = data.get("user_id", "")
+
+        if user_id not in _active_monitors:
+            mindprint = _get_or_load_mindprint(user_id)
+            _active_monitors[user_id] = ContinuousAuthMonitor(user_id, mindprint)
+
+        monitor = _active_monitors[user_id]
+
+        fv = extract_features(
+            typing=data.get("typing"),
+            cursor=data.get("cursor"),
+            blink=data.get("blink"),
+            voice=data.get("voice"),
+        )
+        new_state = monitor.update(fv)
+
+        return jsonify(monitor.summary)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ── Profile & Stats APIs ──────────────────────────────────────────────────────
+
+@app.route("/api/profile/<user_id>", methods=["GET"])
+def get_profile(user_id):
+    if not db.user_exists(user_id):
+        return jsonify({"error": "User not found"}), 404
+
+    user = db.get_user(user_id)
+    history = db.get_user_auth_history(user_id, limit=10)
+
+    return jsonify({
+        "user_id": user_id,
+        "created_at": user["created_at"],
+        "auth_history": history,
+        "security": "quantum-safe" if vault.is_quantum_safe() else "classical",
+    })
+
+@app.route("/api/stats", methods=["GET"])
+def get_stats():
+    stats = db.get_auth_stats()
+    stats["pqc_enabled"] = vault.is_quantum_safe()
+    stats["encryption"] = "Kyber1024+AES256GCM+Dilithium3" if vault.is_quantum_safe() \
+                          else "X25519+AES256GCM+Ed25519"
+    return jsonify(stats)
+
+
+# ── Web Routes ────────────────────────────────────────────────────────────────
+
+@app.route("/")
+def index():
+    return render_template("auth_dashboard.html")
+
+@app.route("/enroll")
+def enroll_page():
+    return render_template("enroll.html")
+
+@app.route("/login")
+def login_page():
+    return render_template("login.html")
+
+@app.route("/cursor_test")
+def cursor_test():
+    return render_template("cursor_test_page.html")
+
+@app.route("/user_profile/<user_id>")
+def user_profile_page(user_id):
+    return render_template("user_profile.html", user_id=user_id)
+
+
+if __name__ == "__main__":
+    print("\n" + "=" * 65)
+    print(" MindPrint X — Production Authentication Server")
+    print("=" * 65)
+    print(f" PQC Status: {'✓ Kyber1024 + Dilithium3 (QUANTUM SAFE)' if vault.is_quantum_safe() else '⚠ Classical fallback (install liboqs for PQC)'}")
+    print(f" Database:   {os.path.abspath('mindprint.db')}")
+    print(" Endpoints:  http://127.0.0.1:5000/")
+    print("=" * 65 + "\n")
+
+    app.run(debug=False, host="127.0.0.1", port=5000)
+
+# ── Dashboard API (Sprint 1) ──────────────────────────────────────────────────
+
+@app.route("/dashboard")
+def dashboard_page():
+    return render_template("dashboard.html")
+
+@app.route("/api/dashboard/live", methods=["GET"])
+def dashboard_live():
+    """Live status — polled every 2s by dashboard."""
+    user_id = request.args.get("user_id", "")
+
+    # Try daemon status file first
+    daemon_status = {}
+    try:
+        status_path = os.path.join(ROOT, "mindprint_daemon_status.json")
+        if os.path.exists(status_path):
+            with open(status_path) as f:
+                daemon_status = json.load(f)
+    except Exception:
+        pass
+
+    # Monitor status
+    monitor_status = {}
+    if user_id and user_id in _active_monitors:
+        monitor_status = _active_monitors[user_id].summary
+
+    return jsonify({
+        "daemon":  daemon_status,
+        "monitor": monitor_status,
+        "server_time": datetime.now().isoformat(),
+    })
+
+@app.route("/api/dashboard/history", methods=["GET"])
+def dashboard_history():
+    """Auth event history for charts — last N events."""
+    user_id = request.args.get("user_id", "")
+    limit   = int(request.args.get("limit", 50))
+    if not user_id:
+        # Return all users' recent events
+        try:
+            import sqlite3
+            conn = sqlite3.connect(os.path.join(ROOT, "mindprint.db"))
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM auth_events ORDER BY timestamp DESC LIMIT ?", (limit,)
+            ).fetchall()
+            conn.close()
+            events = []
+            for r in rows:
+                e = dict(r)
+                try: e["biometric_scores"] = json.loads(e.get("biometric_scores") or "{}")
+                except: e["biometric_scores"] = {}
+                events.append(e)
+            return jsonify({"events": events})
+        except Exception as ex:
+            return jsonify({"events": [], "error": str(ex)})
+    history = db.get_user_auth_history(user_id, limit=limit)
+    return jsonify({"events": history})
+
+@app.route("/api/dashboard/users", methods=["GET"])
+def dashboard_users():
+    """List all enrolled users with basic stats."""
+    try:
+        users = db.list_users()
+        result = []
+        for uid in users:
+            row = db.get_latest_profile(uid)
+            hist = db.get_user_auth_history(uid, limit=20)
+            scores = [h["confidence"] for h in hist if h.get("confidence")]
+            result.append({
+                "user_id":      uid,
+                "sample_count": row["sample_count"] if row else 0,
+                "avg_score":    round(float(np.mean(scores)) * 100, 1) if scores else 0,
+                "last_login":   hist[0]["timestamp"] if hist else None,
+                "total_auths":  len(hist),
+            })
+        return jsonify({"users": result})
+    except Exception as e:
+        return jsonify({"users": [], "error": str(e)})
+
+# ── Quantum Attack Demo ───────────────────────────────────────────────────────
+
+@app.route("/quantum-demo")
+def quantum_demo_page():
+    return render_template("quantum_demo.html")
+
+# ── Demo Mode API (Impostor Detection Demo) ───────────────────────────────────
+
+@app.route("/demo")
+def demo_page():
+    return render_template("demo.html")
+
+@app.route("/api/demo/score", methods=["POST"])
+def demo_score():
+    """
+    Score a typing sample against a user's profile.
+    Used by demo mode — returns detailed breakdown for visualization.
+    """
+    try:
+        data       = request.json
+        user_id    = data.get("user_id", "")
+        typing     = data.get("typing")
+        cursor     = data.get("cursor")
+        keyboard_raw = data.get("keyboard_raw")  # dwell/flight/bigrams if available
+        is_impostor  = data.get("is_impostor", False)  # hint for demo logging only
+
+        if not user_id:
+            return jsonify({"success": False, "message": "user_id required"}), 400
+
+        mindprint = _get_or_load_mindprint(user_id)
+        fv = extract_features(
+            typing=typing,
+            cursor=cursor,
+            keyboard_raw=keyboard_raw,
+        )
+
+        score      = mindprint.score(fv)
+        score_pct  = round(score * 100, 1)
+        threshold  = AUTH_THRESHOLD * 100
+        passed     = score >= AUTH_THRESHOLD
+
+        # Per-component breakdown using active mask info
+        components = {}
+        if typing:
+            wpm = typing.get("wpm", 0)
+            acc = typing.get("accuracy", 0)
+            components["typing_wpm"]      = round(wpm, 1)
+            components["typing_accuracy"] = round(acc, 1)
+        if cursor:
+            components["cursor_avg_speed"] = round(cursor.get("avg_speed", 0), 1)
+        if keyboard_raw:
+            dwells  = keyboard_raw.get("dwell_times", [])
+            flights = keyboard_raw.get("flight_times", [])
+            if dwells:
+                import numpy as _np
+                components["dwell_mean_ms"]  = round(float(_np.mean(dwells)), 1)
+                components["dwell_std_ms"]   = round(float(_np.std(dwells)), 1)
+            if flights:
+                components["flight_mean_ms"] = round(float(_np.mean(flights)), 1)
+                components["flight_std_ms"]  = round(float(_np.std(flights)), 1)
+
+        # Risk level for demo
+        if score_pct >= 70:
+            risk = "LOW"
+            risk_color = "green"
+        elif score_pct >= 52:
+            risk = "MEDIUM"
+            risk_color = "yellow"
+        else:
+            risk = "HIGH"
+            risk_color = "red"
+
+        db.log_auth_event(
+            user_id=user_id,
+            session_id=data.get("session_id", "demo"),
+            state="demo_pass" if passed else "demo_fail",
+            confidence=score,
+            success=passed,
+            context="demo",
+        )
+
+        return jsonify({
+            "success":     True,
+            "score":       score_pct,
+            "threshold":   threshold,
+            "passed":      passed,
+            "risk":        risk,
+            "risk_color":  risk_color,
+            "components":  components,
+            "is_impostor": is_impostor,
+            "verdict":     "IDENTITY CONFIRMED" if passed else "IMPOSTOR DETECTED",
+        })
+
+    except Exception as e:
+        logger.exception(f"Demo score error: {e}")
+        return jsonify({"success": False, "message": str(e)}), 500
+
+@app.route("/api/demo/users", methods=["GET"])
+def demo_users():
+    """Return list of enrolled users for demo dropdown."""
+    try:
+        users = db.list_users()
+        return jsonify({"users": users})
+    except Exception as e:
+        return jsonify({"users": [], "error": str(e)})

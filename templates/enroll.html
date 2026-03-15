@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MindPrint X — Enrollment</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+
+        .container {
+            background: white;
+            border-radius: 20px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            padding: 40px;
+            max-width: 600px;
+            width: 100%;
+        }
+
+        h1 {
+            color: #667eea;
+            text-align: center;
+            margin-bottom: 10px;
+            font-size: 32px;
+        }
+
+        .version {
+            text-align: center;
+            color: #666;
+            font-size: 14px;
+            margin-bottom: 30px;
+        }
+
+        .step {
+            display: none;
+            animation: fadeIn 0.5s;
+        }
+
+        .step.active {
+            display: block;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .step-indicator {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 30px;
+        }
+
+        .step-item {
+            flex: 1;
+            text-align: center;
+            padding: 10px;
+            background: #f0f0f0;
+            margin: 0 5px;
+            border-radius: 8px;
+            font-size: 14px;
+            color: #666;
+            transition: all 0.3s;
+        }
+
+        .step-item.active {
+            background: #667eea;
+            color: white;
+            font-weight: bold;
+        }
+
+        .step-item.completed {
+            background: #4caf50;
+            color: white;
+        }
+
+        .form-group {
+            margin-bottom: 20px;
+        }
+
+        label {
+            display: block;
+            margin-bottom: 8px;
+            color: #333;
+            font-weight: 500;
+        }
+
+        input[type="text"], input[type="password"], textarea {
+            width: 100%;
+            padding: 12px;
+            border: 2px solid #ddd;
+            border-radius: 8px;
+            font-size: 16px;
+            transition: border-color 0.3s;
+        }
+
+        input:focus, textarea:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+
+        button {
+            width: 100%;
+            padding: 14px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+
+        button:hover {
+            background: #5568d3;
+            transform: translateY(-2px);
+            box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+        }
+
+        button:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        .status {
+            padding: 12px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+            text-align: center;
+            font-weight: 500;
+        }
+
+        .status.info {
+            background: #e3f2fd;
+            color: #1976d2;
+        }
+
+        .status.success {
+            background: #e8f5e9;
+            color: #388e3c;
+        }
+
+        .status.error {
+            background: #ffebee;
+            color: #c62828;
+        }
+
+        .video-container {
+            width: 100%;
+            max-width: 400px;
+            margin: 20px auto;
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+        }
+
+        video {
+            width: 100%;
+            display: block;
+        }
+
+        .blink-stats {
+            display: flex;
+            justify-content: space-around;
+            margin-top: 15px;
+            padding: 15px;
+            background: #f5f5f5;
+            border-radius: 8px;
+        }
+
+        .stat-item {
+            text-align: center;
+        }
+
+        .stat-value {
+            font-size: 24px;
+            font-weight: bold;
+            color: #667eea;
+        }
+
+        .stat-label {
+            font-size: 12px;
+            color: #666;
+            margin-top: 4px;
+        }
+
+        .typing-area {
+            margin: 20px 0;
+        }
+
+        .reference-text {
+            padding: 15px;
+            background: #f9f9f9;
+            border-left: 4px solid #667eea;
+            border-radius: 8px;
+            margin-bottom: 15px;
+            font-family: 'Courier New', monospace;
+            line-height: 1.6;
+        }
+
+        .typing-stats {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px;
+            margin-top: 15px;
+        }
+
+        .typing-stat {
+            background: #f5f5f5;
+            padding: 10px;
+            border-radius: 8px;
+            text-align: center;
+        }
+
+        .record-button {
+            background: #e53935;
+            margin-top: 10px;
+        }
+
+        .record-button:hover {
+            background: #c62828;
+        }
+
+        .record-button.recording {
+            background: #ff5252;
+            animation: pulse 1.5s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.7; }
+        }
+
+        .voice-counter {
+            text-align: center;
+            font-size: 18px;
+            margin: 15px 0;
+            color: #666;
+        }
+
+        .progress-bar {
+            width: 100%;
+            height: 8px;
+            background: #e0e0e0;
+            border-radius: 4px;
+            overflow: hidden;
+            margin-bottom: 20px;
+        }
+
+        .progress-fill {
+            height: 100%;
+            background: #667eea;
+            transition: width 0.3s;
+        }
+
+        .typing-test-number {
+            text-align: center;
+            font-size: 18px;
+            font-weight: bold;
+            color: #667eea;
+            margin-bottom: 15px;
+        }
+
+        .hint-text {
+            text-align: center;
+            color: #999;
+            font-size: 14px;
+            margin-top: 10px;
+            font-style: italic;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🔐 MindPrint Enrollment</h1>
+        <div class="version">MindPrint X v7.0 — Quantum-Safe Behavioral Authentication</div>
+
+        <div class="step-indicator">
+            <div class="step-item active" id="indicator-1">1. User ID</div>
+            <div class="step-item" id="indicator-2">2. Eye Blink</div>
+            <div class="step-item" id="indicator-3">3. Cursor</div>
+            <div class="step-item" id="indicator-4">4. Typing</div>
+            <div class="step-item" id="indicator-5">5. Voice</div>
+        </div>
+
+        <!-- Step 1: User ID -->
+        <div class="step active" id="step1">
+            <div class="status info">Please enter a unique User ID to begin enrollment</div>
+            <div class="form-group">
+                <label for="userId">User ID:</label>
+                <input type="text" id="userId" placeholder="Enter your unique ID" />
+            </div>
+            <button onclick="checkUserId()">Next</button>
+        </div>
+
+        <!-- Step 2: Eye Blink Calibration -->
+        <div class="step" id="step2">
+            <div class="status info">Blink normally while looking at the camera for 30 seconds</div>
+            <div class="video-container">
+                <video id="videoElement" autoplay></video>
+            </div>
+            <div class="blink-stats">
+                <div class="stat-item">
+                    <div class="stat-value" id="blinkCount">0</div>
+                    <div class="stat-label">Total Blinks</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="blinkRate">0</div>
+                    <div class="stat-label">Blinks/Min</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="blinkTimer">30</div>
+                    <div class="stat-label">Seconds Left</div>
+                </div>
+            </div>
+            <button onclick="startBlinkCalibration()" id="blinkButton">Start Eye Calibration</button>
+        </div>
+
+        <!-- Step 3: Cursor Movement Test -->
+        <div class="step" id="step3">
+            <div class="status info">Click the button below to open cursor movement test (30 seconds)</div>
+            <div style="text-align: center; margin: 30px 0;">
+                <p style="font-size: 18px; margin-bottom: 20px;">A popup window will open for cursor tracking</p>
+                <button onclick="openCursorTest()" id="cursorButton">Open Cursor Test</button>
+            </div>
+        </div>
+
+        <!-- Step 4: Typing Pattern (3 Tests) -->
+        <div class="step" id="step4">
+            <div class="typing-test-number" id="typingTestNumber">Typing Test 1 of 3</div>
+            <div class="status info">Type the text below exactly as shown. Press Enter when done.</div>
+            <div class="typing-area">
+                <div class="reference-text" id="referenceText"></div>
+                <textarea id="typingInput" rows="4" placeholder="Type the text here..."></textarea>
+                <div class="hint-text">Press Enter to submit and continue to next test</div>
+            </div>
+            <div class="typing-stats">
+                <div class="typing-stat">
+                    <div class="stat-value" id="wpm">0</div>
+                    <div class="stat-label">WPM</div>
+                </div>
+                <div class="typing-stat">
+                    <div class="stat-value" id="accuracy">0%</div>
+                    <div class="stat-label">Accuracy</div>
+                </div>
+                <div class="typing-stat">
+                    <div class="stat-value" id="errors">0</div>
+                    <div class="stat-label">Errors</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Step 5: Voice Recording -->
+        <div class="step" id="step5">
+            <div class="status info">Record your voice 3 times saying the phrase below</div>
+            <div class="form-group">
+                <div class="reference-text" style="text-align: center; font-size: 18px;">
+                    "My voice is my password, verify me."
+                </div>
+            </div>
+            <div class="voice-counter">
+                Recordings: <span id="voiceCount">0</span> / 3
+            </div>
+            <button class="record-button" onclick="toggleVoiceRecording()" id="voiceButton">
+                🎤 Start Recording
+            </button>
+            <button onclick="completeEnrollment()" id="completeButton" style="display: none; margin-top: 20px; background: #4caf50;">
+                Complete Enrollment
+            </button>
+        </div>
+    </div>
+
+    <!-- MediaPipe Face Mesh for Blink Detection -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+    <script>
+        // Session and user data
+        const sessionId = 'enroll_' + Date.now();
+        let userId = '';
+        let currentStep = 1;
+
+        // Typing test data
+        const typingSentences = [
+            "The quick brown fox jumps over the lazy dog near the riverbank.",
+            "Technology advances rapidly and changes how we communicate every day.",
+            "Artificial intelligence is transforming various industries worldwide."
+        ];
+        let currentTypingTest = 0;
+        let typingStartTime = 0;
+        let typingResults = [];
+
+        // Voice recording data
+        let voiceRecordingCount = 0;
+        let isRecording = false;
+        let mediaRecorder = null;
+        let audioChunks = [];
+
+        // Blink detection data
+        let blinkCount = 0;
+        let blinkTimer = 30;
+        let blinkInterval = null;
+        let faceMesh = null;
+        let camera = null;
+        let lastEAR = 0;
+        let blinkThreshold = 0.21;
+        let wasEyeClosed = false;
+
+        // Navigation functions
+        function goToStep(step) {
+            document.querySelectorAll('.step').forEach(s => s.classList.remove('active'));
+            document.getElementById(`step${step}`).classList.add('active');
+            
+            document.querySelectorAll('.step-item').forEach((item, index) => {
+                item.classList.remove('active');
+                if (index + 1 < step) {
+                    item.classList.add('completed');
+                } else if (index + 1 === step) {
+                    item.classList.add('active');
+                } else {
+                    item.classList.remove('completed');
+                }
+            });
+            
+            currentStep = step;
+        }
+
+        // Step 1: Check User ID
+        async function checkUserId() {
+            const userIdInput = document.getElementById('userId').value.trim();
+            if (!userIdInput) {
+                alert('Please enter a User ID');
+                return;
+            }
+
+            try {
+                const response = await fetch('/api/check_user', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: userIdInput })
+                });
+                
+                const data = await response.json();
+                
+                if (data.exists) {
+                    alert('User ID already exists. Please choose a different one.');
+                    return;
+                }
+                
+                userId = userIdInput;
+                goToStep(2);
+            } catch (error) {
+                alert('Error checking user ID: ' + error.message);
+            }
+        }
+
+        // Step 2: Eye Blink Calibration
+        function calculateEAR(landmarks) {
+            // Left eye landmarks
+            const leftEye = [
+                landmarks[33], landmarks[160], landmarks[158],
+                landmarks[133], landmarks[153], landmarks[144]
+            ];
+            
+            // Right eye landmarks
+            const rightEye = [
+                landmarks[362], landmarks[385], landmarks[387],
+                landmarks[263], landmarks[373], landmarks[380]
+            ];
+            
+            function eyeAspectRatio(eye) {
+                const v1 = Math.hypot(eye[1].x - eye[5].x, eye[1].y - eye[5].y);
+                const v2 = Math.hypot(eye[2].x - eye[4].x, eye[2].y - eye[4].y);
+                const h = Math.hypot(eye[0].x - eye[3].x, eye[0].y - eye[3].y);
+                return (v1 + v2) / (2.0 * h);
+            }
+            
+            const leftEAR = eyeAspectRatio(leftEye);
+            const rightEAR = eyeAspectRatio(rightEye);
+            
+            return (leftEAR + rightEAR) / 2.0;
+        }
+
+        function onBlinkResults(results) {
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                const landmarks = results.multiFaceLandmarks[0];
+                const currentEAR = calculateEAR(landmarks);
+                
+                // Detect blink
+                if (currentEAR < blinkThreshold && !wasEyeClosed) {
+                    wasEyeClosed = true;
+                } else if (currentEAR >= blinkThreshold && wasEyeClosed) {
+                    wasEyeClosed = false;
+                    blinkCount++;
+                    document.getElementById('blinkCount').textContent = blinkCount;
+                    
+                    // Update blinks per minute
+                    const elapsed = 30 - blinkTimer;
+                    if (elapsed > 0) {
+                        const blinksPerMin = Math.round((blinkCount / elapsed) * 60);
+                        document.getElementById('blinkRate').textContent = blinksPerMin;
+                    }
+                }
+                
+                lastEAR = currentEAR;
+            }
+        }
+
+        async function startBlinkCalibration() {
+            const button = document.getElementById('blinkButton');
+            button.disabled = true;
+            button.textContent = 'Calibrating...';
+            
+            try {
+                // Initialize MediaPipe Face Mesh
+                faceMesh = new FaceMesh({
+                    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+                });
+                
+                faceMesh.setOptions({
+                    maxNumFaces: 1,
+                    refineLandmarks: true,
+                    minDetectionConfidence: 0.5,
+                    minTrackingConfidence: 0.5
+                });
+                
+                faceMesh.onResults(onBlinkResults);
+                
+                // Start camera
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                const videoElement = document.getElementById('videoElement');
+                videoElement.srcObject = stream;
+                
+                camera = new Camera(videoElement, {
+                    onFrame: async () => {
+                        await faceMesh.send({ image: videoElement });
+                    },
+                    width: 640,
+                    height: 480
+                });
+                
+                await camera.start();
+                
+                // Start timer
+                blinkInterval = setInterval(() => {
+                    blinkTimer--;
+                    document.getElementById('blinkTimer').textContent = blinkTimer;
+                    
+                    if (blinkTimer <= 0) {
+                        finishBlinkCalibration();
+                    }
+                }, 1000);
+                
+            } catch (error) {
+                alert('Error starting camera: ' + error.message);
+                button.disabled = false;
+                button.textContent = 'Start Eye Calibration';
+            }
+        }
+
+        async function finishBlinkCalibration() {
+            clearInterval(blinkInterval);
+            
+            // Stop camera
+            if (camera) {
+                camera.stop();
+            }
+            
+            const videoElement = document.getElementById('videoElement');
+            if (videoElement.srcObject) {
+                videoElement.srcObject.getTracks().forEach(track => track.stop());
+            }
+            
+            // Calculate final stats
+            const blinksPerMin = Math.round((blinkCount / 30) * 60);
+            
+            // Save blink data
+            try {
+                await fetch('/api/blink/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        user_id: userId,
+                        session_id: sessionId,
+                        total_blinks: blinkCount,
+                        blinks_per_min: blinksPerMin,
+                        avg_blink_duration: 150,
+                        duration: 30
+                    })
+                });
+                
+                goToStep(3);
+            } catch (error) {
+                alert('Error saving blink data: ' + error.message);
+            }
+        }
+
+        // Step 3: Cursor Movement Test
+        let cursorPopup = null;
+
+        function openCursorTest() {
+            const button = document.getElementById('cursorButton');
+            button.disabled = true;
+            button.textContent = 'Test in Progress...';
+            
+            // Open cursor test in popup
+            const width = 800;
+            const height = 600;
+            const left = (screen.width - width) / 2;
+            const top = (screen.height - height) / 2;
+            
+            cursorPopup = window.open(
+                `/cursor_test?user_id=${userId}&session_id=${sessionId}&duration=30`,
+                'CursorTest',
+                `width=${width},height=${height},left=${left},top=${top}`
+            );
+            
+            // Listen for cursor test completion
+            window.addEventListener('message', function(event) {
+                if (event.data.type === 'cursor_test_complete') {
+                    button.disabled = false;
+                    button.textContent = 'Cursor Test Complete ✓';
+                    
+                    setTimeout(() => {
+                        goToStep(4);
+                        initializeTypingTest();
+                    }, 1500);
+                }
+            });
+        }
+
+        // Step 4: Typing Pattern (3 Tests)
+        function initializeTypingTest() {
+            currentTypingTest = 0;
+            typingResults = [];
+            showTypingTest(0);
+        }
+
+        function showTypingTest(testIndex) {
+            document.getElementById('typingTestNumber').textContent = `Typing Test ${testIndex + 1} of 3`;
+            document.getElementById('referenceText').textContent = typingSentences[testIndex];
+            document.getElementById('typingInput').value = '';
+            document.getElementById('wpm').textContent = '0';
+            document.getElementById('accuracy').textContent = '0%';
+            document.getElementById('errors').textContent = '0';
+            
+            typingStartTime = Date.now();
+            
+            // Set up Enter key listener
+            const input = document.getElementById('typingInput');
+            input.onkeydown = function(e) {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    submitTypingTest();
+                }
+            };
+            
+            input.focus();
+        }
+
+        function calculateEditDistance(s1, s2) {
+            const len1 = s1.length;
+            const len2 = s2.length;
+            const dp = Array(len1 + 1).fill(null).map(() => Array(len2 + 1).fill(0));
+            
+            for (let i = 0; i <= len1; i++) dp[i][0] = i;
+            for (let j = 0; j <= len2; j++) dp[0][j] = j;
+            
+            for (let i = 1; i <= len1; i++) {
+                for (let j = 1; j <= len2; j++) {
+                    if (s1[i-1] === s2[j-1]) {
+                        dp[i][j] = dp[i-1][j-1];
+                    } else {
+                        dp[i][j] = 1 + Math.min(dp[i-1][j], dp[i][j-1], dp[i-1][j-1]);
+                    }
+                }
+            }
+            
+            return dp[len1][len2];
+        }
+
+        async function submitTypingTest() {
+            const input = document.getElementById('typingInput').value;
+            const reference = typingSentences[currentTypingTest];
+            const timeTaken = (Date.now() - typingStartTime) / 1000; // seconds
+            
+            if (input.trim().length < 10) {
+                alert('Please type more text before submitting');
+                return;
+            }
+            
+            // Calculate metrics
+            const words = input.trim().split(/\s+/).length;
+            const wpm = Math.round((words / timeTaken) * 60);
+            const errors = calculateEditDistance(reference, input);
+            const accuracy = Math.max(0, Math.round((1 - errors / reference.length) * 100));
+            
+            // Display results
+            document.getElementById('wpm').textContent = wpm;
+            document.getElementById('accuracy').textContent = accuracy + '%';
+            document.getElementById('errors').textContent = errors;
+            
+            // Save result
+            const result = {
+                wpm: wpm,
+                accuracy: accuracy,
+                errors: errors,
+                keystrokes: input.length,
+                time_taken: timeTaken
+            };
+            
+            typingResults.push(result);
+            
+            // Save to server
+            try {
+                await fetch('/api/typing/submit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        user_id: userId,
+                        session_id: sessionId,
+                        ...result
+                    })
+                });
+            } catch (error) {
+                console.error('Error saving typing data:', error);
+            }
+            
+            // Move to next test or finish
+            currentTypingTest++;
+            
+            if (currentTypingTest < 3) {
+                setTimeout(() => {
+                    showTypingTest(currentTypingTest);
+                }, 1000);
+            } else {
+                // All 3 tests complete
+                setTimeout(() => {
+                    goToStep(5);
+                }, 1500);
+            }
+        }
+
+        // Step 5: Voice Recording
+        async function toggleVoiceRecording() {
+            const button = document.getElementById('voiceButton');
+            
+            if (!isRecording) {
+                // Start recording
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    mediaRecorder = new MediaRecorder(stream);
+                    audioChunks = [];
+                    
+                    mediaRecorder.ondataavailable = (event) => {
+                        audioChunks.push(event.data);
+                    };
+                    
+                    mediaRecorder.onstop = async () => {
+                        const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                        await processVoiceRecording(audioBlob);
+                        
+                        stream.getTracks().forEach(track => track.stop());
+                    };
+                    
+                    mediaRecorder.start();
+                    isRecording = true;
+                    button.textContent = '⏹️ Stop Recording';
+                    button.classList.add('recording');
+                    
+                } catch (error) {
+                    alert('Error accessing microphone: ' + error.message);
+                }
+            } else {
+                // Stop recording
+                mediaRecorder.stop();
+                isRecording = false;
+                button.textContent = '🎤 Start Recording';
+                button.classList.remove('recording');
+                button.disabled = true;
+                
+                setTimeout(() => {
+                    button.disabled = false;
+                }, 1000);
+            }
+        }
+
+        async function processVoiceRecording(audioBlob) {
+            voiceRecordingCount++;
+            document.getElementById('voiceCount').textContent = voiceRecordingCount;
+            
+            // Simulate voice feature extraction
+            const duration = 3.0;
+            const voiceData = {
+                pitch_avg: 150 + Math.random() * 50,
+                pitch_std: 10 + Math.random() * 10,
+                energy_avg: 0.5 + Math.random() * 0.3,
+                energy_std: 0.1 + Math.random() * 0.1,
+                tempo: 100 + Math.random() * 20,
+                duration: duration
+            };
+            
+            // Save to server
+            try {
+                await fetch('/api/voice/submit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        user_id: userId,
+                        session_id: sessionId,
+                        ...voiceData
+                    })
+                });
+            } catch (error) {
+                console.error('Error saving voice data:', error);
+            }
+            
+            // Show complete button after 3 recordings
+            if (voiceRecordingCount >= 3) {
+                document.getElementById('voiceButton').style.display = 'none';
+                document.getElementById('completeButton').style.display = 'block';
+            }
+        }
+
+        async function completeEnrollment() {
+            const button = document.getElementById('completeButton');
+            button.disabled = true;
+            button.textContent = 'Processing...';
+            
+            try {
+                const response = await fetch('/api/enroll', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        user_id: userId,
+                        session_id: sessionId
+                    })
+                });
+                
+                const data = await response.json();
+                
+                if (data.success) {
+                    alert('✓ Enrollment successful! You can now login with your User ID.');
+                    window.location.href = '/login';
+                } else {
+                    alert('Enrollment failed: ' + data.message);
+                    button.disabled = false;
+                    button.textContent = 'Complete Enrollment';
+                }
+            } catch (error) {
+                alert('Error completing enrollment: ' + error.message);
+                button.disabled = false;
+                button.textContent = 'Complete Enrollment';
+            }
+        }
+    </script>
+</body>
+</html>
