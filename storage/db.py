@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS auth_events (
     context         TEXT,
     biometric_scores TEXT,    -- JSON
     anomaly_flags   TEXT,     -- JSON array
+    feature_vector  TEXT,     -- JSON-encoded float list
     success         INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_auth_user ON auth_events(user_id);
@@ -93,6 +94,10 @@ class Database:
             # Enable WAL for better concurrency
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
+            # Migrate: add feature_vector column if missing
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(auth_events)").fetchall()]
+            if "feature_vector" not in cols:
+                conn.execute("ALTER TABLE auth_events ADD COLUMN feature_vector TEXT")
         logger.info(f"Database initialized: {self.db_path}")
 
     @contextmanager
@@ -189,6 +194,9 @@ class Database:
         result["sealed_blob"] = json.loads(result["sealed_blob"])
         return result
 
+    # Alias used by daemon/service.py
+    get_profile = get_latest_profile
+
     # ── Session Data (replaces mindprint_data.csv) ────────────────────────────
 
     def save_session_data(
@@ -237,17 +245,23 @@ class Database:
         context: str = "",
         biometric_scores: Optional[Dict] = None,
         anomaly_flags: Optional[List] = None,
+        feature_vector=None,
     ) -> None:
+        fv_json = None
+        if feature_vector is not None:
+            import numpy as _np
+            fv_json = json.dumps(feature_vector.tolist() if isinstance(feature_vector, _np.ndarray) else list(feature_vector))
         with self._conn() as conn:
             conn.execute(
                 """INSERT INTO auth_events
                    (user_id, session_id, timestamp, state, confidence, context,
-                    biometric_scores, anomaly_flags, success)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    biometric_scores, anomaly_flags, feature_vector, success)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (user_id, session_id, datetime.utcnow().isoformat(),
                  state, confidence, context,
                  json.dumps(biometric_scores or {}),
                  json.dumps(anomaly_flags or []),
+                 fv_json,
                  int(success))
             )
 
@@ -274,3 +288,26 @@ class Database:
                 (user_id, limit)
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_recent_auth_events(self, limit: int = 1) -> List[Dict]:
+        """Return the most recent auth events across all users."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                """SELECT * FROM auth_events
+                   ORDER BY timestamp DESC LIMIT ?""",
+                (limit,)
+            ).fetchall()
+        results = []
+        for row in rows:
+            r = dict(row)
+            try:
+                r["biometric_scores"] = json.loads(r.get("biometric_scores") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                r["biometric_scores"] = {}
+            try:
+                fv_raw = r.get("feature_vector")
+                r["feature_vector"] = json.loads(fv_raw) if fv_raw else None
+            except (json.JSONDecodeError, TypeError):
+                r["feature_vector"] = None
+            results.append(r)
+        return results

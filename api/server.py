@@ -125,7 +125,13 @@ def _build_feature_vector_from_session(session_id: str) -> np.ndarray:
             "tempo": float(np.mean(tempos)),
         }
 
-    return extract_features(typing=typing, cursor=cursor, blink=blink, voice=voice)
+    # Extract keyboard_raw from last typing sample for feature dims 18-21
+    keyboard_raw = None
+    if typing_rows:
+        keyboard_raw = typing_rows[-1]["data"].get("keyboard_raw")
+
+    return extract_features(typing=typing, cursor=cursor, blink=blink,
+                            voice=voice, keyboard_raw=keyboard_raw)
 
 
 # ── Data Collection APIs ──────────────────────────────────────────────────────
@@ -153,10 +159,13 @@ def save_blink():
 @app.route("/api/typing/submit", methods=["POST"])
 def submit_typing():
     data = request.json
-    db.save_session_data(
-        data["session_id"], data["user_id"], "typing",
-        {k: _safe_float(data.get(k)) for k in
+    save_data = {k: _safe_float(data.get(k)) for k in
          ["wpm", "accuracy", "errors", "keystrokes", "time_taken"]}
+    # Include keyboard_raw timing if provided
+    if data.get("keyboard_raw"):
+        save_data["keyboard_raw"] = data["keyboard_raw"]
+    db.save_session_data(
+        data["session_id"], data["user_id"], "typing", save_data
     )
     return jsonify({"success": True})
 
@@ -275,6 +284,78 @@ def enroll_user():
         logger.exception(f"Enrollment error: {e}")
         return jsonify({"success": False, "message": str(e)}), 500
 
+@app.route("/api/enroll/finalize", methods=["POST"])
+def finalize_enrollment():
+    """Rebuild profile with all samples (initial + boost tests)."""
+    try:
+        data = request.json
+        user_id = data.get("user_id", "").strip()
+        session_id = data.get("session_id", "")
+
+        if not user_id or not db.user_exists(user_id):
+            return jsonify({"success": False, "message": "User not found"}), 404
+
+        # Load all session data
+        typing_rows = db.get_session_data(session_id, "typing")
+        cursor_rows = db.get_session_data(session_id, "cursor")
+        blink_rows  = db.get_session_data(session_id, "blink")
+        voice_rows  = db.get_session_data(session_id, "voice")
+
+        if len(typing_rows) < 1:
+            return jsonify({"success": False, "message": "No typing data found"}), 400
+
+        # Build feature vectors — one per typing sample
+        feature_vectors = []
+        for t_row in typing_rows:
+            fv = extract_features(
+                typing=t_row["data"],
+                cursor=cursor_rows[-1]["data"] if cursor_rows else None,
+                blink=blink_rows[-1]["data"] if blink_rows else None,
+                voice=voice_rows[-1]["data"] if voice_rows else None,
+                keyboard_raw=t_row["data"].get("keyboard_raw"),
+            )
+            feature_vectors.append(fv)
+
+        # Augment with noise
+        _np = __import__("numpy")
+        base_vectors = list(feature_vectors)
+        augmented = []
+        for fv in base_vectors:
+            for _ in range(4):
+                noisy = _np.clip(fv + _np.random.normal(0, 0.03, fv.shape), 0, 1)
+                augmented.append(noisy)
+        feature_vectors = base_vectors + augmented
+        while len(feature_vectors) < 10:
+            feature_vectors.append(_np.clip(
+                base_vectors[0] + _np.random.normal(0, 0.05, base_vectors[0].shape), 0, 1))
+
+        # Rebuild MindPrint model
+        mindprint = MindPrint(user_id)
+        mindprint.enroll(feature_vectors)
+
+        # Re-seal with existing keys
+        user = db.get_user(user_id)
+        sealed = vault.seal(
+            profile_data=mindprint.to_dict(),
+            kyber_public_key=user["kyber_public_key"],
+            dilithium_secret_key=user["dilithium_secret_key"],
+        )
+        version = db.save_profile(user_id, sealed, len(feature_vectors))
+
+        logger.info(f"Finalized profile for {user_id} | v{version} | {len(feature_vectors)} vectors ({len(base_vectors)} real + augmented)")
+
+        return jsonify({
+            "success": True,
+            "message": "Profile rebuilt with all samples",
+            "version": version,
+            "samples": len(feature_vectors),
+            "real_samples": len(base_vectors),
+        })
+
+    except Exception as e:
+        logger.exception(f"Finalize error: {e}")
+        return jsonify({"success": False, "message": str(e)}), 500
+
 
 # ── Authentication ────────────────────────────────────────────────────────────
 
@@ -299,17 +380,18 @@ def authenticate_user():
         confidence = mindprint.score(feature_vector)
         success = confidence >= AUTH_THRESHOLD
 
-        # Get per-modality breakdown for display
-        typing_rows = db.get_session_data(session_id, "typing")
-        cursor_rows = db.get_session_data(session_id, "cursor")
-        blink_rows = db.get_session_data(session_id, "blink")
-        voice_rows = db.get_session_data(session_id, "voice")
+        # Get per-modality breakdown from feature vector
+        fv = feature_vector.tolist()
+        DEFAULT = 0.5
+        def _mscore(dims):
+            vals = [fv[i] for i in dims if i < len(fv) and abs(fv[i] - DEFAULT) > 1e-6]
+            return round(sum(vals) / len(vals) * 100, 1) if vals else None
 
         biometric_scores = {
-            "typing": round(confidence * 100, 1) if typing_rows else None,
-            "cursor": round(confidence * 100, 1) if cursor_rows else None,
-            "blink": round(confidence * 100, 1) if blink_rows else None,
-            "voice": round(confidence * 100, 1) if voice_rows else None,
+            "typing": _mscore([0, 1, 2, 3, 18, 19, 20, 21]),
+            "cursor": _mscore([4, 5, 6, 7, 14, 15]),
+            "blink":  _mscore([8, 9]),
+            "voice":  _mscore([10, 11, 12]),
         }
         biometric_scores = {k: v for k, v in biometric_scores.items() if v is not None}
 
@@ -321,6 +403,7 @@ def authenticate_user():
             confidence=confidence,
             success=success,
             biometric_scores=biometric_scores,
+            feature_vector=feature_vector.tolist(),
         )
 
         # Update monitor if active
@@ -462,6 +545,40 @@ def dashboard_live():
     except Exception:
         pass
 
+    # Compute per-modality scores from latest auth event's feature vector
+    # NOTE: fusion.py initializes all 32 dims to 0.5 (the default).
+    # We must skip dims that are still at 0.5 — they mean "no data".
+    modality_scores = {"typing": None, "cursor": None, "blink": None, "voice": None}
+    try:
+        recent = db.get_recent_auth_events(limit=1)
+        if recent:
+            fv = recent[0].get("feature_vector")
+            if fv and isinstance(fv, list) and len(fv) > 0:
+                DEFAULT = 0.5
+
+                def _modality_score(dims):
+                    """Average of non-default dims in 0-1 scale. None if all default."""
+                    vals = [fv[i] for i in dims if i < len(fv) and abs(fv[i] - DEFAULT) > 1e-6]
+                    if not vals:
+                        return None
+                    raw = sum(vals) / len(vals)
+                    return round(max(0.0, min(1.0, raw)), 4)
+
+                # typing: basic dims 0-3 + keyboard_raw dims 18,19,20,21
+                modality_scores["typing"] = _modality_score([0, 1, 2, 3, 18, 19, 20, 21])
+                # cursor: dims 4,5,6,7,14,15
+                modality_scores["cursor"] = _modality_score([4, 5, 6, 7, 14, 15])
+                # blink: dims 8,9
+                modality_scores["blink"] = _modality_score([8, 9])
+                # voice: dims 10,11,12
+                modality_scores["voice"] = _modality_score([10, 11, 12])
+
+                logger.info(f"[dashboard/live] modality_scores: {modality_scores}")
+    except Exception as e:
+        logger.error(f"[dashboard/live] Modality score error: {e}", exc_info=True)
+
+    daemon_status["modality_scores"] = modality_scores
+
     # Monitor status
     monitor_status = {}
     if user_id and user_id in _active_monitors:
@@ -600,6 +717,7 @@ def demo_score():
             confidence=score,
             success=passed,
             context="demo",
+            feature_vector=fv.tolist(),
         )
 
         return jsonify({

@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -24,7 +25,7 @@
         .container {
             background: white;
             border-radius: 20px;
-            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
             padding: 40px;
             max-width: 600px;
             width: 100%;
@@ -54,8 +55,15 @@
         }
 
         @keyframes fadeIn {
-            from { opacity: 0; transform: translateY(20px); }
-            to { opacity: 1; transform: translateY(0); }
+            from {
+                opacity: 0;
+                transform: translateY(20px);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
         }
 
         .step-indicator {
@@ -98,7 +106,9 @@
             font-weight: 500;
         }
 
-        input[type="text"], input[type="password"], textarea {
+        input[type="text"],
+        input[type="password"],
+        textarea {
             width: 100%;
             padding: 12px;
             border: 2px solid #ddd;
@@ -107,7 +117,8 @@
             transition: border-color 0.3s;
         }
 
-        input:focus, textarea:focus {
+        input:focus,
+        textarea:focus {
             outline: none;
             border-color: #667eea;
         }
@@ -166,7 +177,7 @@
             margin: 20px auto;
             border-radius: 12px;
             overflow: hidden;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
         }
 
         video {
@@ -242,8 +253,15 @@
         }
 
         @keyframes pulse {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.7; }
+
+            0%,
+            100% {
+                opacity: 1;
+            }
+
+            50% {
+                opacity: 0.7;
+            }
         }
 
         .voice-counter {
@@ -285,6 +303,7 @@
         }
     </style>
 </head>
+
 <body>
     <div class="container">
         <h1>🔐 MindPrint Enrollment</h1>
@@ -296,6 +315,7 @@
             <div class="step-item" id="indicator-3">3. Cursor</div>
             <div class="step-item" id="indicator-4">4. Typing</div>
             <div class="step-item" id="indicator-5">5. Voice</div>
+            <div class="step-item" id="indicator-6">6. Boost</div>
         </div>
 
         <!-- Step 1: User ID -->
@@ -379,8 +399,38 @@
             <button class="record-button" onclick="toggleVoiceRecording()" id="voiceButton">
                 🎤 Start Recording
             </button>
-            <button onclick="completeEnrollment()" id="completeButton" style="display: none; margin-top: 20px; background: #4caf50;">
+            <button onclick="completeEnrollment()" id="completeButton"
+                style="display: none; margin-top: 20px; background: #4caf50;">
                 Complete Enrollment
+            </button>
+        </div>
+
+        <!-- Step 6: Accuracy Boost -->
+        <div class="step" id="step6">
+            <div class="status success">✓ Your initial profile is created. Complete 3 quick typing tests to improve accuracy.</div>
+            <div class="typing-test-number" id="boostTestNumber">Accuracy Boost — Test 1/3</div>
+            <div class="status info">Type the text below exactly as shown. Press Enter when done.</div>
+            <div class="typing-area">
+                <div class="reference-text" id="boostReferenceText"></div>
+                <textarea id="boostTypingInput" rows="4" placeholder="Type the text here..."></textarea>
+                <div class="hint-text">Press Enter to submit and continue to next test</div>
+            </div>
+            <div class="typing-stats">
+                <div class="typing-stat">
+                    <div class="stat-value" id="boostWpm">0</div>
+                    <div class="stat-label">WPM</div>
+                </div>
+                <div class="typing-stat">
+                    <div class="stat-value" id="boostAccuracy">0%</div>
+                    <div class="stat-label">Accuracy</div>
+                </div>
+                <div class="typing-stat">
+                    <div class="stat-value" id="boostErrors">0</div>
+                    <div class="stat-label">Errors</div>
+                </div>
+            </div>
+            <button onclick="finalizeEnrollment()" id="finalizeButton" style="display: none; margin-top: 20px; background: #4caf50;">
+                ✓ Finish Enrollment
             </button>
         </div>
     </div>
@@ -401,9 +451,27 @@
             "Technology advances rapidly and changes how we communicate every day.",
             "Artificial intelligence is transforming various industries worldwide."
         ];
+        const boostSentences = [
+            "Security requires constant vigilance and modern encryption techniques.",
+            "Machine learning algorithms improve with more data and better features.",
+            "Behavioral biometrics provide continuous identity verification for users."
+        ];
+
         let currentTypingTest = 0;
         let typingStartTime = 0;
         let typingResults = [];
+
+        // ── Keyboard timing tracking ──────────────────────────────
+        let kbPressTimes = {};      // key -> keydown timestamp
+        let kbLastRelease = null;    // timestamp of last keyup
+        let kbDwellTimes = [];      // ms each key held
+        let kbFlightTimes = [];      // ms between keyup and next keydown
+        let kbBigramTimes = {};      // pair -> [ms, ...]
+        let kbLastKey = null;    // previous key for bigram
+        let kbLastKeyTime = null;    // previous keydown time for bigram
+        let kbErrors = 0;       // backspace count
+        let kbPauseCount = 0;       // pauses > 1500ms
+        let kbLastEventTime = null;
 
         // Voice recording data
         let voiceRecordingCount = 0;
@@ -425,7 +493,7 @@
         function goToStep(step) {
             document.querySelectorAll('.step').forEach(s => s.classList.remove('active'));
             document.getElementById(`step${step}`).classList.add('active');
-            
+
             document.querySelectorAll('.step-item').forEach((item, index) => {
                 item.classList.remove('active');
                 if (index + 1 < step) {
@@ -436,7 +504,7 @@
                     item.classList.remove('completed');
                 }
             });
-            
+
             currentStep = step;
         }
 
@@ -454,14 +522,14 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ user_id: userIdInput })
                 });
-                
+
                 const data = await response.json();
-                
+
                 if (data.exists) {
                     alert('User ID already exists. Please choose a different one.');
                     return;
                 }
-                
+
                 userId = userIdInput;
                 goToStep(2);
             } catch (error) {
@@ -476,23 +544,23 @@
                 landmarks[33], landmarks[160], landmarks[158],
                 landmarks[133], landmarks[153], landmarks[144]
             ];
-            
+
             // Right eye landmarks
             const rightEye = [
                 landmarks[362], landmarks[385], landmarks[387],
                 landmarks[263], landmarks[373], landmarks[380]
             ];
-            
+
             function eyeAspectRatio(eye) {
                 const v1 = Math.hypot(eye[1].x - eye[5].x, eye[1].y - eye[5].y);
                 const v2 = Math.hypot(eye[2].x - eye[4].x, eye[2].y - eye[4].y);
                 const h = Math.hypot(eye[0].x - eye[3].x, eye[0].y - eye[3].y);
                 return (v1 + v2) / (2.0 * h);
             }
-            
+
             const leftEAR = eyeAspectRatio(leftEye);
             const rightEAR = eyeAspectRatio(rightEye);
-            
+
             return (leftEAR + rightEAR) / 2.0;
         }
 
@@ -500,7 +568,7 @@
             if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
                 const landmarks = results.multiFaceLandmarks[0];
                 const currentEAR = calculateEAR(landmarks);
-                
+
                 // Detect blink
                 if (currentEAR < blinkThreshold && !wasEyeClosed) {
                     wasEyeClosed = true;
@@ -508,7 +576,7 @@
                     wasEyeClosed = false;
                     blinkCount++;
                     document.getElementById('blinkCount').textContent = blinkCount;
-                    
+
                     // Update blinks per minute
                     const elapsed = 30 - blinkTimer;
                     if (elapsed > 0) {
@@ -516,7 +584,7 @@
                         document.getElementById('blinkRate').textContent = blinksPerMin;
                     }
                 }
-                
+
                 lastEAR = currentEAR;
             }
         }
@@ -525,27 +593,27 @@
             const button = document.getElementById('blinkButton');
             button.disabled = true;
             button.textContent = 'Calibrating...';
-            
+
             try {
                 // Initialize MediaPipe Face Mesh
                 faceMesh = new FaceMesh({
                     locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
                 });
-                
+
                 faceMesh.setOptions({
                     maxNumFaces: 1,
                     refineLandmarks: true,
                     minDetectionConfidence: 0.5,
                     minTrackingConfidence: 0.5
                 });
-                
+
                 faceMesh.onResults(onBlinkResults);
-                
+
                 // Start camera
                 const stream = await navigator.mediaDevices.getUserMedia({ video: true });
                 const videoElement = document.getElementById('videoElement');
                 videoElement.srcObject = stream;
-                
+
                 camera = new Camera(videoElement, {
                     onFrame: async () => {
                         await faceMesh.send({ image: videoElement });
@@ -553,19 +621,19 @@
                     width: 640,
                     height: 480
                 });
-                
+
                 await camera.start();
-                
+
                 // Start timer
                 blinkInterval = setInterval(() => {
                     blinkTimer--;
                     document.getElementById('blinkTimer').textContent = blinkTimer;
-                    
+
                     if (blinkTimer <= 0) {
                         finishBlinkCalibration();
                     }
                 }, 1000);
-                
+
             } catch (error) {
                 alert('Error starting camera: ' + error.message);
                 button.disabled = false;
@@ -575,20 +643,20 @@
 
         async function finishBlinkCalibration() {
             clearInterval(blinkInterval);
-            
+
             // Stop camera
             if (camera) {
                 camera.stop();
             }
-            
+
             const videoElement = document.getElementById('videoElement');
             if (videoElement.srcObject) {
                 videoElement.srcObject.getTracks().forEach(track => track.stop());
             }
-            
+
             // Calculate final stats
             const blinksPerMin = Math.round((blinkCount / 30) * 60);
-            
+
             // Save blink data
             try {
                 await fetch('/api/blink/save', {
@@ -603,7 +671,7 @@
                         duration: 30
                     })
                 });
-                
+
                 goToStep(3);
             } catch (error) {
                 alert('Error saving blink data: ' + error.message);
@@ -617,25 +685,25 @@
             const button = document.getElementById('cursorButton');
             button.disabled = true;
             button.textContent = 'Test in Progress...';
-            
+
             // Open cursor test in popup
             const width = 800;
             const height = 600;
             const left = (screen.width - width) / 2;
             const top = (screen.height - height) / 2;
-            
+
             cursorPopup = window.open(
                 `/cursor_test?user_id=${userId}&session_id=${sessionId}&duration=30`,
                 'CursorTest',
                 `width=${width},height=${height},left=${left},top=${top}`
             );
-            
+
             // Listen for cursor test completion
-            window.addEventListener('message', function(event) {
+            window.addEventListener('message', function (event) {
                 if (event.data.type === 'cursor_test_complete') {
                     button.disabled = false;
                     button.textContent = 'Cursor Test Complete ✓';
-                    
+
                     setTimeout(() => {
                         goToStep(4);
                         initializeTypingTest();
@@ -651,6 +719,19 @@
             showTypingTest(0);
         }
 
+        function resetKbTracking() {
+            kbPressTimes = {};
+            kbLastRelease = null;
+            kbDwellTimes = [];
+            kbFlightTimes = [];
+            kbBigramTimes = {};
+            kbLastKey = null;
+            kbLastKeyTime = null;
+            kbErrors = 0;
+            kbPauseCount = 0;
+            kbLastEventTime = null;
+        }
+
         function showTypingTest(testIndex) {
             document.getElementById('typingTestNumber').textContent = `Typing Test ${testIndex + 1} of 3`;
             document.getElementById('referenceText').textContent = typingSentences[testIndex];
@@ -658,75 +739,153 @@
             document.getElementById('wpm').textContent = '0';
             document.getElementById('accuracy').textContent = '0%';
             document.getElementById('errors').textContent = '0';
-            
+
+            resetKbTracking();
             typingStartTime = Date.now();
-            
-            // Set up Enter key listener
+
             const input = document.getElementById('typingInput');
-            input.onkeydown = function(e) {
+
+            // ── keydown: record press time + flight time ──────────
+            input.onkeydown = function (e) {
+                const now = Date.now();
+
+                // Enter = submit
                 if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     submitTypingTest();
+                    return;
                 }
+
+                // Pause detection (gap > 1500ms since last event)
+                if (kbLastEventTime !== null && (now - kbLastEventTime) > 1500) {
+                    kbPauseCount++;
+                }
+                kbLastEventTime = now;
+
+                // Backspace = error
+                if (e.key === 'Backspace') kbErrors++;
+
+                // Flight time = gap from last keyup to this keydown
+                if (kbLastRelease !== null) {
+                    const flight = now - kbLastRelease;
+                    if (flight > 5 && flight < 1000) kbFlightTimes.push(flight);
+                }
+
+                // Bigram timing = gap between consecutive keydown events
+                const key = e.key;
+                if (kbLastKey !== null && kbLastKeyTime !== null) {
+                    const bigramGap = now - kbLastKeyTime;
+                    if (bigramGap > 5 && bigramGap < 800) {
+                        const pair = kbLastKey + key;
+                        if (!kbBigramTimes[pair]) kbBigramTimes[pair] = [];
+                        kbBigramTimes[pair].push(bigramGap);
+                    }
+                }
+
+                kbPressTimes[key] = now;
+                kbLastKey = key;
+                kbLastKeyTime = now;
+
+                // Live WPM update
+                updateLiveTypingStats();
             };
-            
+
+            // ── keyup: record dwell time ──────────────────────────
+            input.onkeyup = function (e) {
+                const now = Date.now();
+                const key = e.key;
+                if (kbPressTimes[key] !== undefined) {
+                    const dwell = now - kbPressTimes[key];
+                    if (dwell > 5 && dwell < 500) kbDwellTimes.push(dwell);
+                    delete kbPressTimes[key];
+                }
+                kbLastRelease = now;
+            };
+
             input.focus();
+        }
+
+        function updateLiveTypingStats() {
+            const input = document.getElementById('typingInput').value;
+            const elapsed = Math.max((Date.now() - typingStartTime) / 1000, 0.1);
+            const words = input.trim().split(/\s+/).filter(Boolean).length;
+            const wpm = Math.round((words / elapsed) * 60);
+            document.getElementById('wpm').textContent = wpm || 0;
         }
 
         function calculateEditDistance(s1, s2) {
             const len1 = s1.length;
             const len2 = s2.length;
             const dp = Array(len1 + 1).fill(null).map(() => Array(len2 + 1).fill(0));
-            
+
             for (let i = 0; i <= len1; i++) dp[i][0] = i;
             for (let j = 0; j <= len2; j++) dp[0][j] = j;
-            
+
             for (let i = 1; i <= len1; i++) {
                 for (let j = 1; j <= len2; j++) {
-                    if (s1[i-1] === s2[j-1]) {
-                        dp[i][j] = dp[i-1][j-1];
+                    if (s1[i - 1] === s2[j - 1]) {
+                        dp[i][j] = dp[i - 1][j - 1];
                     } else {
-                        dp[i][j] = 1 + Math.min(dp[i-1][j], dp[i][j-1], dp[i-1][j-1]);
+                        dp[i][j] = 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
                     }
                 }
             }
-            
+
             return dp[len1][len2];
         }
 
         async function submitTypingTest() {
             const input = document.getElementById('typingInput').value;
             const reference = typingSentences[currentTypingTest];
-            const timeTaken = (Date.now() - typingStartTime) / 1000; // seconds
-            
+            const timeTaken = Math.max((Date.now() - typingStartTime) / 1000, 0.1);
+
             if (input.trim().length < 10) {
                 alert('Please type more text before submitting');
                 return;
             }
-            
-            // Calculate metrics
-            const words = input.trim().split(/\s+/).length;
+
+            // ── Basic metrics ─────────────────────────────────────
+            const words = input.trim().split(/\s+/).filter(Boolean).length;
             const wpm = Math.round((words / timeTaken) * 60);
-            const errors = calculateEditDistance(reference, input);
-            const accuracy = Math.max(0, Math.round((1 - errors / reference.length) * 100));
-            
-            // Display results
+            const editDist = calculateEditDistance(reference, input);
+            const accuracy = Math.max(0, Math.round((1 - editDist / reference.length) * 100));
+
             document.getElementById('wpm').textContent = wpm;
             document.getElementById('accuracy').textContent = accuracy + '%';
-            document.getElementById('errors').textContent = errors;
-            
-            // Save result
+            document.getElementById('errors').textContent = editDist;
+
+            // ── Keyboard timing summary ───────────────────────────
+            const elapsed_min = timeTaken / 60;
+            const keyboard_raw = {
+                dwell_times: kbDwellTimes.slice(),
+                flight_times: kbFlightTimes.slice(),
+                bigram_times: kbBigramTimes,
+                error_correction_ms: kbDwellTimes.length > 0
+                    ? kbDwellTimes.reduce((a, b) => a + b, 0) / kbDwellTimes.length
+                    : 300,
+                pauses_per_min: elapsed_min > 0 ? kbPauseCount / elapsed_min : 0,
+            };
+
+            // ── Console debug (remove in production) ─────────────
+            console.log(`[MindPrint] Test ${currentTypingTest + 1} timing:`,
+                `dwell=${kbDwellTimes.length} samples`,
+                `flight=${kbFlightTimes.length} samples`,
+                `bigrams=${Object.keys(kbBigramTimes).length} pairs`,
+                `WPM=${wpm}`
+            );
+
             const result = {
                 wpm: wpm,
                 accuracy: accuracy,
-                errors: errors,
+                errors: editDist,
                 keystrokes: input.length,
-                time_taken: timeTaken
+                time_taken: timeTaken,
+                keyboard_raw: keyboard_raw,
             };
-            
+
             typingResults.push(result);
-            
-            // Save to server
+
+            // ── Send to server ────────────────────────────────────
             try {
                 await fetch('/api/typing/submit', {
                     method: 'POST',
@@ -734,55 +893,54 @@
                     body: JSON.stringify({
                         user_id: userId,
                         session_id: sessionId,
-                        ...result
+                        wpm: wpm,
+                        accuracy: accuracy,
+                        errors: editDist,
+                        keystrokes: input.length,
+                        time_taken: timeTaken,
+                        keyboard_raw: keyboard_raw,
                     })
                 });
             } catch (error) {
                 console.error('Error saving typing data:', error);
             }
-            
-            // Move to next test or finish
+
             currentTypingTest++;
-            
+
             if (currentTypingTest < 3) {
-                setTimeout(() => {
-                    showTypingTest(currentTypingTest);
-                }, 1000);
+                setTimeout(() => showTypingTest(currentTypingTest), 1000);
             } else {
-                // All 3 tests complete
-                setTimeout(() => {
-                    goToStep(5);
-                }, 1500);
+                setTimeout(() => goToStep(5), 1500);
             }
         }
 
         // Step 5: Voice Recording
         async function toggleVoiceRecording() {
             const button = document.getElementById('voiceButton');
-            
+
             if (!isRecording) {
                 // Start recording
                 try {
                     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
                     mediaRecorder = new MediaRecorder(stream);
                     audioChunks = [];
-                    
+
                     mediaRecorder.ondataavailable = (event) => {
                         audioChunks.push(event.data);
                     };
-                    
+
                     mediaRecorder.onstop = async () => {
                         const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
                         await processVoiceRecording(audioBlob);
-                        
+
                         stream.getTracks().forEach(track => track.stop());
                     };
-                    
+
                     mediaRecorder.start();
                     isRecording = true;
                     button.textContent = '⏹️ Stop Recording';
                     button.classList.add('recording');
-                    
+
                 } catch (error) {
                     alert('Error accessing microphone: ' + error.message);
                 }
@@ -793,7 +951,7 @@
                 button.textContent = '🎤 Start Recording';
                 button.classList.remove('recording');
                 button.disabled = true;
-                
+
                 setTimeout(() => {
                     button.disabled = false;
                 }, 1000);
@@ -803,7 +961,7 @@
         async function processVoiceRecording(audioBlob) {
             voiceRecordingCount++;
             document.getElementById('voiceCount').textContent = voiceRecordingCount;
-            
+
             // Simulate voice feature extraction
             const duration = 3.0;
             const voiceData = {
@@ -814,7 +972,7 @@
                 tempo: 100 + Math.random() * 20,
                 duration: duration
             };
-            
+
             // Save to server
             try {
                 await fetch('/api/voice/submit', {
@@ -829,7 +987,7 @@
             } catch (error) {
                 console.error('Error saving voice data:', error);
             }
-            
+
             // Show complete button after 3 recordings
             if (voiceRecordingCount >= 3) {
                 document.getElementById('voiceButton').style.display = 'none';
@@ -841,7 +999,7 @@
             const button = document.getElementById('completeButton');
             button.disabled = true;
             button.textContent = 'Processing...';
-            
+
             try {
                 const response = await fetch('/api/enroll', {
                     method: 'POST',
@@ -851,12 +1009,12 @@
                         session_id: sessionId
                     })
                 });
-                
+
                 const data = await response.json();
-                
+
                 if (data.success) {
-                    alert('✓ Enrollment successful! You can now login with your User ID.');
-                    window.location.href = '/login';
+                    goToStep(6);
+                    initBoostTests();
                 } else {
                     alert('Enrollment failed: ' + data.message);
                     button.disabled = false;
@@ -868,6 +1026,171 @@
                 button.textContent = 'Complete Enrollment';
             }
         }
+
+        // ── Step 6: Accuracy Boost Tests ──────────────────────────────
+        let currentBoostTest = 0;
+        let boostStartTime = 0;
+
+        function initBoostTests() {
+            currentBoostTest = 0;
+            showBoostTest(0);
+        }
+
+        function showBoostTest(testIndex) {
+            document.getElementById('boostTestNumber').textContent = `Accuracy Boost — Test ${testIndex + 1}/3`;
+            document.getElementById('boostReferenceText').textContent = boostSentences[testIndex];
+            document.getElementById('boostTypingInput').value = '';
+            document.getElementById('boostWpm').textContent = '0';
+            document.getElementById('boostAccuracy').textContent = '0%';
+            document.getElementById('boostErrors').textContent = '0';
+            document.getElementById('finalizeButton').style.display = 'none';
+
+            resetKbTracking();
+            boostStartTime = Date.now();
+
+            const input = document.getElementById('boostTypingInput');
+
+            // keydown: Enter submit + keyboard timing (same as step 4)
+            input.onkeydown = function (e) {
+                const now = Date.now();
+
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    submitBoostTest();
+                    return;
+                }
+
+                if (kbLastEventTime !== null && (now - kbLastEventTime) > 1500) kbPauseCount++;
+                kbLastEventTime = now;
+                if (e.key === 'Backspace') kbErrors++;
+
+                if (kbLastRelease !== null) {
+                    const flight = now - kbLastRelease;
+                    if (flight > 5 && flight < 1000) kbFlightTimes.push(flight);
+                }
+
+                const key = e.key;
+                if (kbLastKey !== null && kbLastKeyTime !== null) {
+                    const bigramGap = now - kbLastKeyTime;
+                    if (bigramGap > 5 && bigramGap < 800) {
+                        const pair = kbLastKey + key;
+                        if (!kbBigramTimes[pair]) kbBigramTimes[pair] = [];
+                        kbBigramTimes[pair].push(bigramGap);
+                    }
+                }
+
+                kbPressTimes[key] = now;
+                kbLastKey = key;
+                kbLastKeyTime = now;
+            };
+
+            // keyup: dwell time
+            input.onkeyup = function (e) {
+                const now = Date.now();
+                const key = e.key;
+                if (kbPressTimes[key] !== undefined) {
+                    const dwell = now - kbPressTimes[key];
+                    if (dwell > 5 && dwell < 500) kbDwellTimes.push(dwell);
+                    delete kbPressTimes[key];
+                }
+                kbLastRelease = now;
+            };
+
+            input.focus();
+        }
+
+        async function submitBoostTest() {
+            const input = document.getElementById('boostTypingInput').value;
+            const reference = boostSentences[currentBoostTest];
+            const timeTaken = Math.max((Date.now() - boostStartTime) / 1000, 0.1);
+
+            if (input.trim().length < 10) {
+                alert('Please type more text before submitting');
+                return;
+            }
+
+            const words = input.trim().split(/\s+/).filter(Boolean).length;
+            const wpm = Math.round((words / timeTaken) * 60);
+            const editDist = calculateEditDistance(reference, input);
+            const accuracy = Math.max(0, Math.round((1 - editDist / reference.length) * 100));
+
+            document.getElementById('boostWpm').textContent = wpm;
+            document.getElementById('boostAccuracy').textContent = accuracy + '%';
+            document.getElementById('boostErrors').textContent = editDist;
+
+            const elapsed_min = timeTaken / 60;
+            const keyboard_raw = {
+                dwell_times: kbDwellTimes.slice(),
+                flight_times: kbFlightTimes.slice(),
+                bigram_times: kbBigramTimes,
+                error_correction_ms: kbDwellTimes.length > 0
+                    ? kbDwellTimes.reduce((a, b) => a + b, 0) / kbDwellTimes.length
+                    : 300,
+                pauses_per_min: elapsed_min > 0 ? kbPauseCount / elapsed_min : 0,
+            };
+
+            console.log(`[MindPrint] Boost ${currentBoostTest + 1} timing:`,
+                `dwell=${kbDwellTimes.length} samples`,
+                `flight=${kbFlightTimes.length} samples`,
+                `bigrams=${Object.keys(kbBigramTimes).length} pairs`,
+                `WPM=${wpm}`
+            );
+
+            try {
+                await fetch('/api/typing/submit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        user_id: userId,
+                        session_id: sessionId,
+                        keyboard_raw: keyboard_raw,
+                        wpm: wpm,
+                        accuracy: accuracy,
+                        errors: editDist,
+                        keystrokes: input.length,
+                        time_taken: timeTaken,
+                    })
+                });
+            } catch (error) {
+                console.error('Error saving boost typing data:', error);
+            }
+
+            currentBoostTest++;
+            if (currentBoostTest < 3) {
+                setTimeout(() => showBoostTest(currentBoostTest), 1000);
+            } else {
+                document.getElementById('boostTestNumber').textContent = 'All boost tests complete!';
+                document.getElementById('finalizeButton').style.display = 'block';
+            }
+        }
+
+        async function finalizeEnrollment() {
+            const btn = document.getElementById('finalizeButton');
+            btn.disabled = true;
+            btn.textContent = 'Rebuilding profile...';
+
+            try {
+                const response = await fetch('/api/enroll/finalize', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: userId, session_id: sessionId })
+                });
+                const data = await response.json();
+                if (data.success) {
+                    alert('✓ Profile rebuilt with ' + data.samples + ' samples. You can now login!');
+                    window.location.href = '/login';
+                } else {
+                    alert('Finalize failed: ' + data.message);
+                    btn.disabled = false;
+                    btn.textContent = '✓ Finish Enrollment';
+                }
+            } catch (error) {
+                alert('Error finalizing: ' + error.message);
+                btn.disabled = false;
+                btn.textContent = '✓ Finish Enrollment';
+            }
+        }
     </script>
 </body>
+
 </html>
