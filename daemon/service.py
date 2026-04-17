@@ -18,19 +18,23 @@ Run:
   python daemon/service.py --uninstall-startup
 """
 
-import os, sys, time, json, logging, threading, argparse, ctypes
+import os, sys, time, json, logging, threading, argparse, ctypes, math, collections
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from typing import Optional, Dict, List, Tuple
+
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from core.behavioral.collectors.gaze import BlinkMonitor
 from core.behavioral.models.continuous import ContinuousAuthMonitor, AuthState
 from core.behavioral.features.fusion import extract_features, detect_context
 from core.security.vault import ProfileVault
 from core.behavioral.models.profile import MindPrint
+from core.behavioral.collectors.voice import VoiceMonitor
 from storage.db import Database
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -130,7 +134,10 @@ class EnhancedCollector:
         self._ms_listener  = None
         self._active_window = ""
         self._context_mode  = 1.0
+        self._mouse_buffer = collections.deque(maxlen=500)
+        self._mouse_listener = None
         self.reset()
+        self._start_mouse_listener()
 
     def reset(self):
         # Keyboard
@@ -160,6 +167,15 @@ class EnhancedCollector:
         # Window
         self._window_start = time.time()
 
+    def _start_mouse_listener(self):
+        """Start a dedicated mouse movement listener that feeds the buffer."""
+        if not PYNPUT_OK:
+            return
+        def on_move(x, y):
+            self._mouse_buffer.append((x, y, time.time()))
+        self._mouse_listener = ms.Listener(on_move=on_move)
+        self._mouse_listener.start()
+
     def start(self) -> bool:
         if not PYNPUT_OK:
             return False
@@ -179,7 +195,7 @@ class EnhancedCollector:
             return False
 
     def stop(self):
-        for l in [self._kb_listener, self._ms_listener]:
+        for l in [self._kb_listener, self._ms_listener, self._mouse_listener]:
             if l:
                 try: l.stop()
                 except: pass
@@ -293,7 +309,7 @@ class EnhancedCollector:
             self._last_scroll_t = now
 
     # ── Feature extraction ────────────────────────────────────────────────────
-    def get_features(self):
+    def get_features(self, blink_data=None):
         """Extract feature vector from current window. Resets collection."""
         import numpy as np
         with self._lock:
@@ -348,8 +364,19 @@ class EnhancedCollector:
             }
 
         mouse_raw = None
-        if positions or speeds:
-            mouse_raw = {"positions": positions, "speeds": speeds}
+        positions = list(self._mouse_buffer)
+        if len(positions) >= 10:
+            buf_speeds = []
+            for i in range(1, len(positions)):
+                dx = positions[i][0] - positions[i-1][0]
+                dy = positions[i][1] - positions[i-1][1]
+                dt = max(positions[i][2] - positions[i-1][2], 0.001)
+                buf_speeds.append(math.sqrt(dx*dx + dy*dy) / dt)
+            mouse_raw = {
+                "positions": [(p[0], p[1], p[2]) for p in positions[-50:]],
+                "speeds": buf_speeds[-50:]
+            }
+        self._mouse_buffer.clear()
 
         scroll_raw = None
         if scroll_ev > 0:
@@ -359,6 +386,7 @@ class EnhancedCollector:
             typing=typing, cursor=cursor,
             keyboard_raw=keyboard_raw, mouse_raw=mouse_raw,
             scroll_raw=scroll_raw, active_window=window,
+            blink=blink_data  # <--- Add this line
         )
         return fv, typing, cursor, keyboard_raw, window
 
@@ -385,6 +413,15 @@ class MindPrintDaemon:
         self.db        = Database(os.path.join(ROOT, "mindprint.db"))
         self.vault     = ProfileVault()
         self.collector = EnhancedCollector()
+
+        # Camera-based blink monitor with privacy toggle
+        self.blink_monitor = BlinkMonitor()
+        self.blink_monitor.start()
+
+        # Mic-based voice monitor
+        self.voice_monitor = VoiceMonitor()
+        self.voice_monitor.start()
+
         self.monitor:  Optional[ContinuousAuthMonitor] = None
         self.running   = False
         self._last_alert = 0.0
@@ -461,6 +498,8 @@ class MindPrintDaemon:
         logger.info("Stopping...")
         self.running = False
         self.collector.stop()
+        self.blink_monitor.stop()
+        self.voice_monitor.stop()
         self._update_status("stopped", 0.0, "")
         if self._tray:
             try: self._tray.stop()
@@ -470,11 +509,18 @@ class MindPrintDaemon:
         time.sleep(self.ANALYSIS_INTERVAL)
         while self.running:
             try:
-                fv, typing, cursor, kb_raw, window = self.collector.get_features()
-                has_data = typing or cursor or kb_raw
+                current_blink_data = self.blink_monitor.get_current_metrics()
+                current_voice_data = self.voice_monitor.get_current_metrics()
+                fv, typing, cursor, kb_raw, window = self.collector.get_features(blink_data=current_blink_data, voice_data=current_voice_data)
+                has_data = typing or cursor or kb_raw or current_blink_data or current_voice_data
                 if has_data:
                     state = self.monitor.update(fv)
                     conf  = self.monitor.current_score
+                    
+                    # 🚀 THE FIX: Bypass the Monitor's bouncer and force-feed the ML profile!
+                    if hasattr(self.monitor, 'mindprint'):
+                        self.monitor.mindprint.update(fv, conf)
+
                     ctx   = detect_context(window)
                     ctx_name = {0.0:"focused",0.5:"casual",0.75:"browsing"}.get(ctx,"unknown")
                     logger.info(
@@ -488,7 +534,6 @@ class MindPrintDaemon:
             except Exception as e:
                 logger.error(f"Analysis error: {e}", exc_info=True)
             time.sleep(self.ANALYSIS_INTERVAL)
-
     def _security_action(self, state: AuthState, conf: float):
         now = time.time()
         if now - self._last_alert < self.ALERT_COOLDOWN:
@@ -505,7 +550,7 @@ class MindPrintDaemon:
             if elapsed > 60:
                 logger.warning(f"⚠ CHALLENGE TIMEOUT {elapsed:.0f}s — score={conf:.3f}")
                 self._last_alert = now
-                self.db.log_event(self.user_id, "daemon", "challenged",
+                self.db.log_auth_event(self.user_id, "daemon", "challenged",
                                   conf, False, flags=["CHALLENGE_TIMEOUT"])
         elif state == AuthState.DEGRADED:
             logger.warning(f"⚠ DEGRADED — score={conf:.3f}")
@@ -581,10 +626,16 @@ class MindPrintDaemon:
             )
         def on_lock(icon, item): lock_windows_session()
 
+        def on_toggle_camera(icon, item):
+            is_active = self.blink_monitor.toggle_privacy()
+            state = "ON" if is_active else "OFF"
+            icon.notify(f"Camera Privacy: {state}")
+
         menu = pystray.Menu(
             pystray.MenuItem("MindPrint X  ●  Monitoring", None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Status", on_status),
+            pystray.MenuItem("Toggle Camera (Privacy)", on_toggle_camera),
             pystray.MenuItem("Lock Now", on_lock),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", on_quit),

@@ -1,5 +1,19 @@
-echo __pycache__/ > .gitignore
-echo *.pyc >> .gitignore
-echo *.db >> .gitignore
-echo *.log >> .gitignore
-echo liboqs/ >> .gitignore
+# Virtual Environment (The most important one)
+mp_env/
+
+# Python internals
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# MindPrint X Data & Logs (Keep your personal data off GitHub)
+*.db
+*.db-wal
+*.db-shm
+*.log
+mindprint_data.csv
+
+# Libraries & IDEs
+liboqs/
+.vscode/

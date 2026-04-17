@@ -110,15 +110,35 @@ class MindPrint:
         self.last_updated = _now()
 
     def update(self, vector: np.ndarray, confidence: float) -> None:
-        if not self.is_trained or confidence < self.UPDATE_THRESHOLD:
-            return
         vector = self._align_dim(vector)
+
+        # ── 1. The Startup "God-Mode" Burn-In Phase ──
+        # Force the model to unconditionally learn your first 50 samples
+        if self.sample_count < 50:
+            self._history.append(vector)
+            self.sample_count += 1
+            
+            logger.info(f"[{self.user_id}] Absorbing raw biometric data... ({self.sample_count}/50)")
+            
+            # Continuously retrain the SVM on every tick once we hit 6 samples
+            if self.sample_count >= self.MIN_SAMPLES_FOR_SVM:
+                try:
+                    self.enroll(self._history)
+                except Exception as e:
+                    logger.debug(f"Retrain skip: {e}")
+            return # Skip the security filter completely during burn-in
+
+        # ── 2. Standard Production Security Filter ──
+        # Only reached AFTER you have 50 perfect baseline samples
+        if confidence < self.UPDATE_THRESHOLD:
+            return
+
         self._history.append(vector)
         if len(self._history) > self.MAX_HISTORY:
             self._history = self._history[-self.MAX_HISTORY:]
         self.sample_count += 1
         self.last_updated  = _now()
-        # Retrain on updated history
+        
         try:
             self.enroll(self._history)
         except Exception as e:

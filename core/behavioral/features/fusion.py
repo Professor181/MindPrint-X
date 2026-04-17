@@ -198,6 +198,22 @@ def extract_features(
     ])
     f[27] = active / 4.0
 
+    # 🚀 VOICE INJECTION: 14 Slots (13 MFCC + 1 Pitch)
+    # Mapping into slots 18-31 as requested, filling with 0.0 if None
+    if voice:
+        mfccs = voice.get("mfcc_mean", [])
+        pitch = float(voice.get("avg_pitch", 0.0))
+        if mfccs and len(mfccs) >= 13:
+            for i in range(13):
+                # MFCC bounds roughly [-200, 200]
+                f[18 + i] = np.clip((mfccs[i] + 200) / 400.0, 0.0, 1.0)
+        if pitch > 0:
+            f[31] = np.clip((pitch - _N["pitch_min"]) / (_N["pitch_max"] - _N["pitch_min"]), 0.0, 1.0)
+        else:
+            f[31] = 0.0
+    else:
+        f[18:32] = 0.0
+
     return f
 
 
