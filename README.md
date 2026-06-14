@@ -1,184 +1,157 @@
+
 # MindPrint X 🔐
 
-**Hardware-Free Behavioral Authentication with Post-Quantum Cryptography**
+**Continuous Zero-Trust Behavioral Authentication with Post-Quantum Cryptography**
 
-Version 7.0 — Production Architecture
+Version 7.0 — Enterprise Prototype
 
 ---
 
 ## What Is MindPrint X?
 
-MindPrint X authenticates users by recognizing *how* they interact with a computer — their typing rhythm, mouse movement style, blink patterns, and voice characteristics — rather than what they know (passwords) or what they own (hardware tokens).
+MindPrint X shifts endpoint security from "Point-in-Time" to **Continuous Zero-Trust**. It authenticates users by recognizing *how* they interact with a computer — their typing rhythm, mouse movement style, blink patterns, and facial geometry — rather than relying on static passwords that are useless the moment a user steps away from an unlocked machine.
 
-**Who it's for:** Rural clinics, libraries, community centers, senior care facilities, and any environment where expensive biometric hardware is unavailable but strong authentication is needed.
+If an unauthorized user assumes control of an unlocked session, the system detects the behavioral anomaly via machine learning and enforces an immediate, **Fail-Closed operating system lock**.
+
+**Target Environments:** Corporate workstations, defense networks, secure facilities, and any environment where frictionless, hardware-free biometric security is required.
 
 ---
 
 ## How It Works
 
-### 1. Enrollment (One Time, ~5 Minutes)
-The user interacts naturally with the system. MindPrint records:
-- 3 typing tests → WPM, accuracy, rhythm
-- 1 cursor movement session → speed, trajectory, density
-- Eye blink tracking (via webcam) → blinks/min, duration
-- 3 voice samples → pitch, energy, tempo
+### 1. Enrollment (The Baseline)
 
-These are combined into a **14-dimensional feature vector** and used to train a **One-Class SVM** model — a machine learning model that learns the boundary of "this is you" rather than just memorizing averages.
+The user interacts naturally with the system. The background daemon silently records:
 
-The trained profile is **encrypted with Kyber1024** (post-quantum KEM) + **AES-256-GCM**, then **signed with Dilithium3** (post-quantum signature), and stored in an encrypted SQLite database.
+* **Keystroke Dynamics:** Flight times, dwell times, and typing rhythms.
+* **Cursor Vectors:** Mouse acceleration, velocity curves, and click cadences.
+* **Liveness Tracking:** Facial geometry and blink rate frequency.
 
-### 2. Login (Ongoing)
-When the user logs in, fresh behavioral data is collected and scored against their profile. The score is a confidence percentage. If it exceeds the threshold (72%), authentication succeeds.
+These metrics are fused into a dense **45-dimensional feature vector**. This data trains a **One-Class Support Vector Machine (SVM)** — creating a highly precise, mathematical boundary around the true user's unique identity.
 
-### 3. Continuous Monitoring
-After login, a background daemon continues monitoring behavior. If behavior changes suddenly (possible account takeover), the system:
-- First enters **DEGRADED** state (watching)
-- Then escalates to **CHALLENGED** (explicit re-auth required)
-- Finally **LOCKS** the session if anomaly persists
+The trained profile is **encrypted with Kyber1024** (post-quantum KEM) + **AES-256-GCM**, signed with **Dilithium3** (post-quantum signature), and stored in an SQLite database.
+
+### 2. Continuous Monitoring & The Sliding Window
+
+Authentication does not stop at login. A background daemon continuously evaluates the user:
+
+* **The Micro-Collector (1s):** Compresses raw hardware interrupts into structured statistical blocks.
+* **The Macro-Evaluator (30s):** Aggregates thirty 1-second blocks to form a live 45D vector, scoring it against the One-Class SVM.
+* **Bounded FIFO Memory:** To prevent database bloat and "Concept Drift," the system utilizes a strict sliding window capped at **150 biometric vectors**. This gives the model a rolling temporal memory of exactly 75 minutes, ensuring hyper-relevant accuracy while keeping Post-Quantum decryption instantaneous.
+
+### 3. Dual-Threshold Hysteresis (Anti-Poisoning)
+
+If behavior changes suddenly, the system utilizes a Dual-Threshold logic to prevent the baseline from absorbing impostor data:
+
+* **Buffer Zone:** If the confidence score drops slightly (e.g., user fatigue), the system enters a degraded state without locking.
+* **Threat Detected:** If the score drops below the absolute threshold, the anomalous data is mathematically rejected, and the system **LOCKS** the Windows session instantly.
 
 ---
 
-## Architecture
+## Team & Contributions
 
-```
+MindPrint X was developed by a 4-person hackathon team, with strictly delineated roles between engineering and product strategy:
+
+* **Yash Kalaskar — Lead Engineer & Systems Architect:** Sole developer of the MindPrint X codebase. Architected and wrote 100% of the software, including the Continuous Authentication daemon, the One-Class SVM machine learning pipeline, the Dual-Threshold Hysteresis logic, and the Post-Quantum Cryptography (PQC) integrations, with system design, research and presentation support.
+* **Puja Nikam — Lead Product Strategist:** Directed the problem-solution mapping, conceptual system design, competitive research, architectural diagramming, and final presentation strategy.
+* **Atharv Dubal — Project and presentation support.
+* **Shloka Pampattiwar — Project and presentation support.
+
+**Intellectual Property Notice:** The conceptual framework and product design were co-architected by the Lead Engineer and Lead Product Strategist. However, all source code, mathematical modeling, and technical implementations within this repository are the exclusive intellectual property of the Lead Engineer.
+
+---
+
+## Core Architecture
+
+```text
 mindprint_x/
 │
-├── core/                          ← Pure Python, zero framework deps
+├── core/                           ← Pure Python, Zero-Trust Engine
 │   ├── behavioral/
-│   │   ├── features/fusion.py     ← Raw data → 14D feature vector
+│   │   ├── features/fusion.py      ← Raw data → 45D feature vector
 │   │   └── models/
-│   │       ├── profile.py         ← MindPrint (OneClassSVM per user)
-│   │       └── continuous.py      ← Auth state machine
+│   │       ├── profile.py          ← MindPrint (OneClassSVM + Bounded FIFO)
+│   │       └── continuous.py       ← Auth state machine & Hysteresis
 │   └── security/
 │       ├── pqc/
-│       │   ├── kyber.py           ← Kyber1024 KEM (ML-KEM / FIPS 203)
-│       │   └── dilithium.py       ← Dilithium3 signatures (ML-DSA / FIPS 204)
-│       └── vault.py               ← Hybrid encrypt/decrypt profiles
+│       │   ├── kyber.py            ← Kyber1024 KEM (ML-KEM / FIPS 203)
+│       │   └── dilithium.py        ← Dilithium3 signatures (ML-DSA / FIPS 204)
+│       └── vault.py                ← Hybrid encrypt/decrypt profiles
 │
-├── api/server.py                  ← Flask (thin HTTP adapter)
-├── daemon/service.py              ← Background monitoring service
-├── storage/db.py                  ← SQLite (replaces JSON+CSV)
-├── migrate.py                     ← One-time migration from v6.0
+├── api/server.py                   ← Flask (Thin HTTP adapter / Master Dashboard)
+├── daemon/service.py               ← Background hardware monitoring service
+├── storage/db.py                   ← SQLite (Encrypted baseline storage)
 │
 ├── deploy/
-│   ├── systemd/mindprint.service  ← Linux autostart
+│   ├── systemd/mindprint.service   ← Linux autostart
 │   └── macos/com.mindprint.x.daemon.plist
 │
-└── templates/                     ← HTML pages
+└── templates/                      ← HTML Dashboard
+
 ```
-
----
-
-## Quick Start
-
-### Install dependencies
-```bash
-pip install -r requirements.txt
-```
-
-### (Optional but recommended) Install post-quantum crypto
-```bash
-# Install liboqs C library first — see https://github.com/open-quantum-safe/liboqs
-# Then:
-pip install liboqs-python
-```
-Without liboqs, the system uses X25519+Ed25519 (classical, still strong).
-
-### Migrate existing data from v6.0
-```bash
-python migrate.py --profiles user_profiles.json --db mindprint.db
-```
-
-### Run the server
-```bash
-cd mindprint_x
-python api/server.py
-```
-
-Open http://127.0.0.1:5000
-
----
-
-## Key Upgrades from v6.0
-
-| Feature | v6.0 (Prototype) | v7.0 (MindPrint X) |
-|---|---|---|
-| Profile Storage | Plain JSON file | Encrypted SQLite |
-| Scoring | Mean ± std comparison | OneClassSVM per user |
-| Encryption | None | Kyber1024 + AES-256-GCM |
-| Integrity | None | Dilithium3 signatures |
-| Auth Model | Point-in-time | Continuous state machine |
-| Data Storage | CSV files | SQLite with indexed tables |
-| Architecture | Single file | Modular packages |
-| Deployment | Manual | systemd / launchd services |
 
 ---
 
 ## Post-Quantum Cryptography Details
 
-MindPrint X uses **NIST-standardized post-quantum algorithms** (finalized August 2024):
+MindPrint X utilizes **NIST-standardized post-quantum algorithms** (Finalized August 2024) to future-proof biometric profiles against cryptographically relevant quantum computers.
 
 ### Kyber1024 (FIPS 203 — ML-KEM)
-- Used for: encrypting behavioral profiles at rest
-- Pattern: KEM → shared secret → AES-256-GCM (hybrid encryption)
-- Security: Level 5 (equivalent to AES-256)
+
+* **Role:** Encrypting behavioral profiles at rest.
+* **Pattern:** KEM → shared secret → AES-256-GCM (Hybrid Encryption).
+* **Security:** Level 5 (Equivalent to AES-256).
 
 ### Dilithium3 (FIPS 204 — ML-DSA)
-- Used for: signing profile data before storage
-- Prevents: offline tampering, profile substitution attacks
-- Security: Level 3 (128-bit quantum security)
 
-**Why hybrid encryption?** Kyber generates the key, AES does the bulk encryption. This is the standard pattern used in TLS 1.3 and recommended by NIST for post-quantum migration.
-
----
-
-## Continuous Authentication States
-
-```
-UNAUTHENTICATED ──(score ≥ 0.75)──► AUTHENTICATED
-AUTHENTICATED   ──(score < 0.55)──► DEGRADED
-DEGRADED        ──(score ≥ 0.75)──► AUTHENTICATED  (auto-recovery)
-DEGRADED        ──(30s elapsed)──► CHALLENGED
-CHALLENGED      ──(manual OK)──► AUTHENTICATED
-CHALLENGED      ──(5 min)──► LOCKED
-LOCKED          ──(admin reset)──► UNAUTHENTICATED
-```
-
-Thresholds adjust automatically based on context (banking = stricter, general browsing = relaxed).
+* **Role:** Signing profile data before storage.
+* **Protection:** Prevents offline database tampering and profile substitution attacks.
+* **Security:** Level 3 (128-bit quantum security).
 
 ---
 
-## Deployment as a Service
+## Future Enterprise Scope (Architecture Ready)
 
-### Linux
+While this repository represents the functional prototype, the architecture is designed to support Ring-0 and hardware-level integrations for corporate deployment:
+
+1. **TPM 2.0 Hardware Binding:** PQC decryption keys bound directly to the motherboard's Trusted Platform Module to prevent off-device decryption.
+2. **Indestructible Database Locks:** Daemon elevation to a `SYSTEM`-level Windows Service utilizing `FILE_SHARE_NONE` Win32 API calls, rendering `mindprint.db` completely undeletable by standard users or malware.
+3. **Active Incident Response:** Remote webhook notifications and dynamic Honeypot workspace generation upon threat detection.
+
+---
+
+## Quick Start
+
+### 1. Install dependencies
+
 ```bash
-sudo cp deploy/systemd/mindprint.service /etc/systemd/system/
-sudo systemctl enable mindprint
-sudo systemctl start mindprint
+pip install -r requirements.txt
+
 ```
 
-### macOS
+### 2. Install Post-Quantum Crypto (Required for full security)
+
+*Install liboqs C library first — see [https://github.com/open-quantum-safe/liboqs*](https://github.com/open-quantum-safe/liboqs)
+
 ```bash
-cp deploy/macos/com.mindprint.x.daemon.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.mindprint.x.daemon.plist
+pip install liboqs-python
+
 ```
 
+### 3. Run the Engine
+
+```bash
+cd mindprint_x
+python api/server.py
+
+```
+
+Open [http://127.0.0.1:5000](http://127.0.0.1:5000) to view the Master Security Dashboard.
+
 ---
 
-## Privacy Notes
+## Privacy & Licensing
 
-- Raw keystrokes are **never stored** — only extracted features (WPM, accuracy)
-- Behavioral data is **encrypted before writing to disk**
-- Users can delete their profile at any time
-- This system should be deployed with explicit user consent
-- GDPR Article 9 applies — behavioral biometrics are sensitive data
-
----
-
-## Roadmap
-
-- [ ] Browser extension for URL-based context detection
-- [ ] Cross-device profile sync (encrypted)
-- [ ] Admin dashboard with anomaly visualization
-- [ ] FIDO2/WebAuthn integration
-- [ ] liboqs wheel bundling for easier Windows installation
+* Raw keystrokes are **never stored** — only extracted statistical features (WPM, flight times, accuracy).
+* Behavioral data is **encrypted before writing to disk**.
+* Licensed under **GNU GPLv3**. External use requires attribution to the Lead Architect and adherence to copyleft open-source provisions.

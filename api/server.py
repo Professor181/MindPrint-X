@@ -15,6 +15,7 @@ if ROOT not in sys.path:
 
 import json
 import secrets
+import subprocess
 import logging
 import numpy as np
 from datetime import datetime
@@ -50,7 +51,7 @@ vault = ProfileVault()
 # In-memory session monitors (user_id → ContinuousAuthMonitor)
 _active_monitors: Dict[str, ContinuousAuthMonitor] = {}
 
-AUTH_THRESHOLD = 0.52  # Sprint 1: lower threshold
+AUTH_THRESHOLD = 0.60  # Sprint 1: higher sensitivity threshold
 
 # ── Global error handlers — always return JSON, never HTML ───────────────────
 @app.errorhandler(Exception)
@@ -134,50 +135,7 @@ def _build_feature_vector_from_session(session_id: str) -> np.ndarray:
                             voice=voice, keyboard_raw=keyboard_raw)
 
 
-# ── Data Collection APIs ──────────────────────────────────────────────────────
-
-@app.route("/api/cursor/save", methods=["POST"])
-def save_cursor():
-    data = request.json
-    db.save_session_data(
-        data["session_id"], data["user_id"], "cursor",
-        {k: _safe_float(data.get(k)) for k in
-         ["avg_speed", "max_speed", "min_speed", "movements", "hover_time", "duration"]}
-    )
-    return jsonify({"success": True})
-
-@app.route("/api/blink/save", methods=["POST"])
-def save_blink():
-    data = request.json
-    db.save_session_data(
-        data["session_id"], data["user_id"], "blink",
-        {k: _safe_float(data.get(k)) for k in
-         ["total_blinks", "blinks_per_min", "avg_blink_duration", "duration"]}
-    )
-    return jsonify({"success": True})
-
-@app.route("/api/typing/submit", methods=["POST"])
-def submit_typing():
-    data = request.json
-    save_data = {k: _safe_float(data.get(k)) for k in
-         ["wpm", "accuracy", "errors", "keystrokes", "time_taken"]}
-    # Include keyboard_raw timing if provided
-    if data.get("keyboard_raw"):
-        save_data["keyboard_raw"] = data["keyboard_raw"]
-    db.save_session_data(
-        data["session_id"], data["user_id"], "typing", save_data
-    )
-    return jsonify({"success": True})
-
-@app.route("/api/voice/submit", methods=["POST"])
-def submit_voice():
-    data = request.json
-    db.save_session_data(
-        data["session_id"], data["user_id"], "voice",
-        {k: _safe_float(data.get(k)) for k in
-         ["pitch_avg", "pitch_std", "energy_avg", "energy_std", "tempo", "duration"]}
-    )
-    return jsonify({"success": True})
+# ── (Data Collection APIs removed — daemon handles all sensor collection) ────
 
 
 # ── Enrollment ────────────────────────────────────────────────────────────────
@@ -189,10 +147,15 @@ def check_user():
 
 @app.route("/api/enroll", methods=["POST"])
 def enroll_user():
+    """
+    Daemon-Native Provisioning enrollment.
+    Step 1 (handled by UI): User enters username + agrees to consent warning.
+    Step 2 (this route):    Generate PQC keys, create DB entry, launch daemon.
+    NO feature vectors are collected here — the daemon handles all training.
+    """
     try:
         data = request.json
         user_id = data.get("user_id", "").strip()
-        session_id = data.get("session_id", "")
 
         if not user_id:
             return jsonify({"success": False, "message": "User ID required"}), 400
@@ -200,63 +163,10 @@ def enroll_user():
         if db.user_exists(user_id):
             return jsonify({"success": False, "message": "User already exists"}), 400
 
-        # Check we have enough data
-        typing_rows = db.get_session_data(session_id, "typing")
-        cursor_rows = db.get_session_data(session_id, "cursor")
-
-        if len(typing_rows) < 1 or len(cursor_rows) < 1:
-            return jsonify({
-                "success": False,
-                "message": "Insufficient biometric data collected"
-            }), 400
-
-        # Build multiple feature vectors from session data
-        # (for enrollment we use all available typing samples as separate vectors)
-        feature_vectors = []
-
-        # One feature vector per typing sample (if multiple)
-        blink_rows = db.get_session_data(session_id, "blink")
-        voice_rows = db.get_session_data(session_id, "voice")
-
-        for t_row in typing_rows:
-            fv = extract_features(
-                typing=t_row["data"],
-                cursor=cursor_rows[-1]["data"] if cursor_rows else None,
-                blink=blink_rows[-1]["data"] if blink_rows else None,
-                voice=voice_rows[-1]["data"] if voice_rows else None,
-            )
-            feature_vectors.append(fv)
-
-        # Augment enrollment vectors with small noise to build richer SVM boundary.
-        # This simulates natural variation in your typing across different moments.
-        _np = __import__("numpy")
-        base_vectors = list(feature_vectors)
-        augmented = []
-        for fv in base_vectors:
-            for _ in range(4):  # 4 augmented copies per real sample
-                noisy = _np.clip(fv + _np.random.normal(0, 0.03, fv.shape), 0, 1)
-                augmented.append(noisy)
-        feature_vectors = base_vectors + augmented
-        # Minimum 10 vectors for SVM to build a proper boundary
-        while len(feature_vectors) < 10:
-            feature_vectors.append(_np.clip(
-                base_vectors[0] + _np.random.normal(0, 0.05, base_vectors[0].shape), 0, 1))
-
-        # Build MindPrint model
-        mindprint = MindPrint(user_id)
-        mindprint.enroll(feature_vectors)
-
-        # Generate user's cryptographic keys
+        # ── Generate PQC cryptographic keys (ML-KEM-1024 + ML-DSA-65) ─────
         keys = vault.generate_user_keys()
 
-        # Seal the profile
-        sealed = vault.seal(
-            profile_data=mindprint.to_dict(),
-            kyber_public_key=keys["kyber_public"],
-            dilithium_secret_key=keys["dilithium_secret"],
-        )
-
-        # Store in database
+        # ── Create database entry (keys only — NO profile yet) ────────────
         db.create_user(
             user_id=user_id,
             kyber_public=keys["kyber_public"],
@@ -264,97 +174,45 @@ def enroll_user():
             dilithium_public=keys["dilithium_public"],
             dilithium_secret=keys["dilithium_secret"],
         )
-        version = db.save_profile(user_id, sealed, len(feature_vectors))
 
         pqc_status = "Quantum-Safe (Kyber1024+Dilithium3)" if vault.is_quantum_safe() \
                      else "Classical (X25519+Ed25519) — install liboqs for PQC"
 
-        logger.info(f"Enrolled user: {user_id} | v{version} | {pqc_status}")
+        # ── Launch daemon in PROVISIONING_MODE (background, no-lock) ──────
+        daemon_cmd = [
+            sys.executable,
+            os.path.join(ROOT, "daemon", "service.py"),
+            "--user", user_id,
+            "--no-lock",
+        ]
+        try:
+            subprocess.Popen(
+                daemon_cmd,
+                cwd=ROOT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            logger.info(f"Daemon launched for provisioning: {' '.join(daemon_cmd)}")
+        except Exception as spawn_err:
+            logger.error(f"Daemon launch failed: {spawn_err}")
+            # Enrollment still succeeded (user + keys exist) — daemon can
+            # be started manually later.
+
+        logger.info(f"Enrolled user: {user_id} | {pqc_status} | Daemon provisioning started")
 
         return jsonify({
             "success": True,
-            "message": "Enrollment successful",
+            "message": "Training initiated. You may close this window.",
             "user_id": user_id,
-            "version": version,
             "security": pqc_status,
-            "samples": len(feature_vectors),
         })
 
     except Exception as e:
         logger.exception(f"Enrollment error: {e}")
         return jsonify({"success": False, "message": str(e)}), 500
 
-@app.route("/api/enroll/finalize", methods=["POST"])
-def finalize_enrollment():
-    """Rebuild profile with all samples (initial + boost tests)."""
-    try:
-        data = request.json
-        user_id = data.get("user_id", "").strip()
-        session_id = data.get("session_id", "")
-
-        if not user_id or not db.user_exists(user_id):
-            return jsonify({"success": False, "message": "User not found"}), 404
-
-        # Load all session data
-        typing_rows = db.get_session_data(session_id, "typing")
-        cursor_rows = db.get_session_data(session_id, "cursor")
-        blink_rows  = db.get_session_data(session_id, "blink")
-        voice_rows  = db.get_session_data(session_id, "voice")
-
-        if len(typing_rows) < 1:
-            return jsonify({"success": False, "message": "No typing data found"}), 400
-
-        # Build feature vectors — one per typing sample
-        feature_vectors = []
-        for t_row in typing_rows:
-            fv = extract_features(
-                typing=t_row["data"],
-                cursor=cursor_rows[-1]["data"] if cursor_rows else None,
-                blink=blink_rows[-1]["data"] if blink_rows else None,
-                voice=voice_rows[-1]["data"] if voice_rows else None,
-                keyboard_raw=t_row["data"].get("keyboard_raw"),
-            )
-            feature_vectors.append(fv)
-
-        # Augment with noise
-        _np = __import__("numpy")
-        base_vectors = list(feature_vectors)
-        augmented = []
-        for fv in base_vectors:
-            for _ in range(4):
-                noisy = _np.clip(fv + _np.random.normal(0, 0.03, fv.shape), 0, 1)
-                augmented.append(noisy)
-        feature_vectors = base_vectors + augmented
-        while len(feature_vectors) < 10:
-            feature_vectors.append(_np.clip(
-                base_vectors[0] + _np.random.normal(0, 0.05, base_vectors[0].shape), 0, 1))
-
-        # Rebuild MindPrint model
-        mindprint = MindPrint(user_id)
-        mindprint.enroll(feature_vectors)
-
-        # Re-seal with existing keys
-        user = db.get_user(user_id)
-        sealed = vault.seal(
-            profile_data=mindprint.to_dict(),
-            kyber_public_key=user["kyber_public_key"],
-            dilithium_secret_key=user["dilithium_secret_key"],
-        )
-        version = db.save_profile(user_id, sealed, len(feature_vectors))
-
-        logger.info(f"Finalized profile for {user_id} | v{version} | {len(feature_vectors)} vectors ({len(base_vectors)} real + augmented)")
-
-        return jsonify({
-            "success": True,
-            "message": "Profile rebuilt with all samples",
-            "version": version,
-            "samples": len(feature_vectors),
-            "real_samples": len(base_vectors),
-        })
-
-    except Exception as e:
-        logger.exception(f"Finalize error: {e}")
-        return jsonify({"success": False, "message": str(e)}), 500
+# ── (Finalize endpoint removed — daemon handles profile training) ─────────────
 
 
 # ── Authentication ────────────────────────────────────────────────────────────
@@ -584,9 +442,21 @@ def dashboard_live():
     if user_id and user_id in _active_monitors:
         monitor_status = _active_monitors[user_id].summary
 
+    # Extract ensemble-specific fields for top-level access
+    ensemble_data = {
+        "ensemble_mode":    daemon_status.get("ensemble_mode", "unknown"),
+        "pipeline_scores":  daemon_status.get("pipeline_scores", {}),
+        "active_weights":   daemon_status.get("active_weights", {}),
+        "trust_remaining":  daemon_status.get("trust_remaining", 1.0),
+        "ema_score":        daemon_status.get("ema_score", 0.0),
+        "face_detected":    daemon_status.get("face_detected", False),
+        "idle_duration_sec": daemon_status.get("idle_duration_sec", 0.0),
+    }
+
     return jsonify({
-        "daemon":  daemon_status,
-        "monitor": monitor_status,
+        "daemon":   daemon_status,
+        "monitor":  monitor_status,
+        "ensemble": ensemble_data,
         "server_time": datetime.now().isoformat(),
     })
 

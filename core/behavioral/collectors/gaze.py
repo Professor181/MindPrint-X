@@ -26,6 +26,8 @@ class BlinkMonitor:
         self.blink_durations = []
         self.is_blinking = False
         self.blink_start = 0
+        self.face_detected = False
+        self._face_lost_time = None
 
     def start(self):
         self.running = True
@@ -84,6 +86,8 @@ class BlinkMonitor:
             results = self.face_mesh.process(image)
 
             if results.multi_face_landmarks:
+                self.face_detected = True
+                self._face_lost_time = None
                 landmarks = results.multi_face_landmarks[0].landmark
                 left_ear = self._calculate_ear(landmarks, LEFT_EYE)
                 right_ear = self._calculate_ear(landmarks, RIGHT_EYE)
@@ -102,6 +106,10 @@ class BlinkMonitor:
                             self.blink_durations.append(duration)
                             if len(self.blink_durations) > 20:
                                 self.blink_durations.pop(0)
+            else:
+                self.face_detected = False
+                if self._face_lost_time is None:
+                    self._face_lost_time = time.time()
 
             time.sleep(0.03) 
 
@@ -115,5 +123,6 @@ class BlinkMonitor:
         
         return {
             "blinks_per_min": bpm,
-            "avg_blink_duration": avg_dur
+            "avg_blink_duration": avg_dur,
+            "face_detected": self.face_detected,
         }

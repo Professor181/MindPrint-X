@@ -272,9 +272,41 @@ canvas { width:100%; display:block; }
 }
 .no-data { padding:32px; text-align:center; color:var(--text3); font-size:13px; }
 .divider { border:none; border-top:1px solid var(--border); margin:0; }
+
+/* ── THREAT OVERLAY ── */
+#threatOverlay {
+  position: fixed; inset: 0; z-index: 9999;
+  background: rgba(244, 63, 90, 0.9);
+  display: none; align-items: center; justify-content: center;
+  flex-direction: column; text-align: center;
+  animation: pulseRed 1.5s infinite;
+}
+#threatOverlay .title {
+  font-family: var(--mono); font-size: 80px; font-weight: 800; color: #fff;
+  letter-spacing: 5px; animation: flashText 0.5s infinite alternate;
+}
+#threatOverlay .subtitle {
+  font-family: var(--mono); font-size: 30px; font-weight: 700; color: #fff;
+  letter-spacing: 12px; margin-top: 10px;
+}
+@keyframes pulseRed {
+  0% { background: rgba(244, 63, 90, 0.8); }
+  50% { background: rgba(244, 63, 90, 1.0); }
+  100% { background: rgba(244, 63, 90, 0.8); }
+}
+@keyframes flashText {
+  0% { opacity: 1; }
+  100% { opacity: 0.5; }
+}
 </style>
 </head>
 <body>
+
+<!-- ═══ THREAT OVERLAY ═══ -->
+<div id="threatOverlay">
+  <div class="title">THREAT DETECTED</div>
+  <div class="subtitle">SYSTEM LOCKED</div>
+</div>
 
 <!-- ═══ NAV ═══ -->
 <nav>
@@ -787,7 +819,8 @@ function showPage(name) {
 const SC = {
   authenticated:'#22d3a0', degraded:'#fbbf24',
   challenged:'#f97316', locked:'#f43f5e',
-  failed:'#f43f5e', inactive:'#475569'
+  failed:'#f43f5e', inactive:'#475569',
+  provisioning:'#fbbf24'
 };
 function scoreColor(s) {
   if (s>=70) return '#22d3a0';
@@ -1030,25 +1063,64 @@ async function fetchLive() {
     if (dm.confidence != null) {
       const score = dm.confidence;
       const state = dm.state || 'inactive';
-      updateRing(score, state);
+      const isProvisioning = (state === 'provisioning' || dm.mode === 'PROVISIONING');
 
-      // Tiles
-      document.getElementById('tileConf').textContent = Math.round(score)+'%';
-      document.getElementById('tileConf').style.color = scoreColor(score);
-      document.getElementById('tileState').textContent = score>=THRESHOLD?'✓ PASSED':'✗ BELOW THRESHOLD';
-      document.getElementById('tileStateName').textContent = state.toUpperCase();
-      document.getElementById('tileContext').textContent = 'Context: '+(dm.context||'unknown');
-      document.getElementById('tileObs').textContent = dm.observations||0;
-      document.getElementById('tileDaemon').textContent = state.toUpperCase();
-      document.getElementById('tileDaemon').style.color = SC[state]||'#475569';
-      document.getElementById('tileDaemonSub').textContent = 'User: '+(dm.user_id||'--');
-      document.getElementById('ringMeta').textContent =
-        `User: ${dm.user_id||'--'} · ${dm.observations||0} observations · Context: ${dm.context||'unknown'}`;
+      // ── PROVISIONING_MODE: neutral training UI, NO threat overlay ──
+      const overlay = document.getElementById('threatOverlay');
+      if (isProvisioning) {
+        overlay.style.display = 'none';
 
-      // Live chart point
-      livePoints.push({t: Date.now(), score, state});
-      if (livePoints.length>80) livePoints.shift();
-      drawLive();
+        // Show training status instead of confidence %
+        updateRing(0, 'inactive');
+        document.getElementById('ringNum').textContent = '--';
+        document.getElementById('ringNum').style.color = '#475569';
+        document.getElementById('ringStatePill').textContent = 'PROVISIONING';
+        document.getElementById('ringStatePill').style.background = 'rgba(56,189,248,0.15)';
+        document.getElementById('ringStatePill').style.color = '#38bdf8';
+        document.getElementById('liveTag').textContent = 'TRAINING';
+        document.getElementById('liveTag').style.background = 'rgba(56,189,248,0.15)';
+        document.getElementById('liveTag').style.color = '#38bdf8';
+
+        document.getElementById('tileConf').textContent = '--';
+        document.getElementById('tileConf').style.color = '#475569';
+        document.getElementById('tileState').textContent = 'Collecting vectors...';
+        document.getElementById('tileStateName').textContent = 'PROVISIONING BASELINE';
+        document.getElementById('tileStateName').style.color = '#38bdf8';
+        document.getElementById('tileContext').textContent = dm.context || 'Collecting behavioral data';
+        document.getElementById('tileObs').textContent = dm.observations || 0;
+        document.getElementById('tileDaemon').textContent = 'TRAINING';
+        document.getElementById('tileDaemon').style.color = '#38bdf8';
+        document.getElementById('tileDaemonSub').textContent = 'User: ' + (dm.user_id || '--');
+        document.getElementById('ringMeta').textContent =
+          `User: ${dm.user_id||'--'} · ${dm.context||'Collecting baseline vectors'}`;
+      } else {
+        // ── ENFORCEMENT_MODE: normal confidence + threat overlay ─────
+        if (score < 52) {
+          overlay.style.display = 'flex';
+        } else {
+          overlay.style.display = 'none';
+        }
+
+        updateRing(score, state);
+
+        // Tiles
+        document.getElementById('tileConf').textContent = Math.round(score)+'%';
+        document.getElementById('tileConf').style.color = scoreColor(score);
+        document.getElementById('tileState').textContent = score>=THRESHOLD?'✓ PASSED':'✗ BELOW THRESHOLD';
+        document.getElementById('tileStateName').textContent = state.toUpperCase();
+        document.getElementById('tileContext').textContent = 'Context: '+(dm.context||'unknown');
+        document.getElementById('tileObs').textContent = dm.observations||0;
+        document.getElementById('tileDaemon').textContent = state.toUpperCase();
+        document.getElementById('tileDaemon').style.color = SC[state]||'#475569';
+        document.getElementById('tileDaemonSub').textContent = 'User: '+(dm.user_id||'--');
+        document.getElementById('ringMeta').textContent =
+          `User: ${dm.user_id||'--'} · ${dm.observations||0} observations · Context: ${dm.context||'unknown'}`;
+
+        // Live chart point
+        livePoints.push({t: Date.now(), score, state});
+        if (livePoints.length>80) livePoints.shift();
+        drawLive();
+      }
     }
 
     // Modality bars from daemon

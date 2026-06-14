@@ -247,10 +247,6 @@ class Database:
         anomaly_flags: Optional[List] = None,
         feature_vector=None,
     ) -> None:
-        fv_json = None
-        if feature_vector is not None:
-            import numpy as _np
-            fv_json = json.dumps(feature_vector.tolist() if isinstance(feature_vector, _np.ndarray) else list(feature_vector))
         with self._conn() as conn:
             conn.execute(
                 """INSERT INTO auth_events
@@ -261,7 +257,7 @@ class Database:
                  state, confidence, context,
                  json.dumps(biometric_scores or {}),
                  json.dumps(anomaly_flags or []),
-                 fv_json,
+                 None, # Privacy Scrub: Never store raw feature vectors
                  int(success))
             )
 

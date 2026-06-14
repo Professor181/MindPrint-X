@@ -28,10 +28,16 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+# ── Bounded FIFO constant ─────────────────────────────────────────────────────
+# Caps the number of biometric vectors stored in a profile's history.
+# Prevents unbounded SVM training time and database bloat while keeping
+# enough recent data for a stable decision boundary.
+MAX_PROFILE_VECTORS = 1000
+
+
 class MindPrint:
     MIN_SAMPLES_FOR_SVM = 6
-    UPDATE_THRESHOLD    = 0.58
-    MAX_HISTORY         = 150
+    UPDATE_THRESHOLD    = 0.80   # aligned with ABSORPTION_THRESHOLD (anti-poisoning)
 
     def __init__(self, user_id: str):
         self.user_id      = user_id
@@ -76,6 +82,9 @@ class MindPrint:
 
     # ── Training ──────────────────────────────────────────────────────────────
     def enroll(self, vectors: List[np.ndarray]) -> None:
+        # ── Bounded FIFO: keep only the most recent vectors ──────────
+        if len(vectors) > MAX_PROFILE_VECTORS:
+            vectors = vectors[-MAX_PROFILE_VECTORS:]
         X = np.array(vectors, dtype=np.float64)
         self.feature_dim  = X.shape[1]
         self._history     = list(vectors)
@@ -134,8 +143,8 @@ class MindPrint:
             return
 
         self._history.append(vector)
-        if len(self._history) > self.MAX_HISTORY:
-            self._history = self._history[-self.MAX_HISTORY:]
+        if len(self._history) > MAX_PROFILE_VECTORS:
+            self._history = self._history[-MAX_PROFILE_VECTORS:]
         self.sample_count += 1
         self.last_updated  = _now()
         

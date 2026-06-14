@@ -198,21 +198,40 @@ def extract_features(
     ])
     f[27] = active / 4.0
 
-    # 🚀 VOICE INJECTION: 14 Slots (13 MFCC + 1 Pitch)
-    # Mapping into slots 18-31 as requested, filling with 0.0 if None
+    # ── Voice MFCC Injection (non-destructive) ─────────────────────────────
+    # Keyboard_raw owns f[18-23, 28-30].  Voice MFCC+pitch fill ONLY the
+    # free slots: f[24-25] (if not used by mouse), f[26] (context — keep),
+    # f[27] (density — keep), f[31] (pitch).
+    #
+    # SAFE voice-only slots (guaranteed no collision): f[31]
+    # Conditionally safe: f[24], f[25] (only if mouse_raw didn't set them).
+    #
+    # We store a compact voice summary instead of the full 13 MFCCs to
+    # avoid stomping keyboard timing features that are critical for the
+    # enrollment↔daemon score alignment.
+    _KB_SLOTS = {18, 19, 20, 21, 22, 23, 28, 29, 30}
     if voice:
         mfccs = voice.get("mfcc_mean", [])
         pitch = float(voice.get("avg_pitch", 0.0))
         if mfccs and len(mfccs) >= 13:
-            for i in range(13):
-                # MFCC bounds roughly [-200, 200]
-                f[18 + i] = np.clip((mfccs[i] + 200) / 400.0, 0.0, 1.0)
+            # Compress 13 MFCCs → 2 summary features (mean + std of all coeffs)
+            mfcc_arr = np.array(mfccs[:13], dtype=float)
+            mfcc_mean_norm = np.clip((float(np.mean(mfcc_arr)) + 200) / 400.0, 0, 1)
+            mfcc_std_norm  = np.clip(float(np.std(mfcc_arr)) / 100.0, 0, 1)
+            # Write ONLY to slots not owned by keyboard_raw or mouse_raw
+            if f[24] == 0.5:  # untouched by mouse_raw
+                f[24] = mfcc_mean_norm
+            if f[25] == 0.5:  # untouched by mouse_raw
+                f[25] = mfcc_std_norm
         if pitch > 0:
             f[31] = np.clip((pitch - _N["pitch_min"]) / (_N["pitch_max"] - _N["pitch_min"]), 0.0, 1.0)
         else:
             f[31] = 0.0
     else:
-        f[18:32] = 0.0
+        # Zero out ONLY voice-owned slots — NEVER touch keyboard_raw slots
+        for s in (24, 25, 31):
+            if s not in _KB_SLOTS:
+                f[s] = 0.0
 
     return f
 
@@ -225,8 +244,8 @@ def build_feature_labels() -> List[str]:
         "modality_mask","cursor_direction_changes","cursor_micro_tremor",
         "scroll_speed","scroll_rhythm",
         "dwell_mean","dwell_std","flight_mean","flight_std","bigram_mean","bigram_std",
-        "micro_tremor","mouse_acceleration","context_mode","activity_density",
-        "error_correction_speed","pause_frequency","rhythm_consistency","reserved",
+        "mfcc_summary_mean","mfcc_summary_std","context_mode","activity_density",
+        "error_correction_speed","pause_frequency","rhythm_consistency","voice_pitch_norm",
     ]
 
 # Backward-compat: old callers that only pass 4 args still work

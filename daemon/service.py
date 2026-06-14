@@ -31,6 +31,7 @@ if ROOT not in sys.path:
 
 from core.behavioral.collectors.gaze import BlinkMonitor
 from core.behavioral.models.continuous import ContinuousAuthMonitor, AuthState
+from core.behavioral.models.ensemble import EnsembleScorer
 from core.behavioral.features.fusion import extract_features, detect_context
 from core.security.vault import ProfileVault
 from core.behavioral.models.profile import MindPrint
@@ -194,6 +195,16 @@ class EnhancedCollector:
             logger.error(f"Collector start failed: {e}")
             return False
 
+    def peek_activity(self):
+        """Non-destructive check of which sensors currently have data.
+        Does NOT reset any buffers — safe to call from the 1s ensemble loop."""
+        with self._lock:
+            return {
+                "typing": self._total_keys > 0,
+                "cursor": (len(self._mouse_buffer) > 0
+                           or len(self._mouse_speeds) > 0),
+            }
+
     def stop(self):
         for l in [self._kb_listener, self._ms_listener, self._mouse_listener]:
             if l:
@@ -221,6 +232,8 @@ class EnhancedCollector:
 
     def _on_press(self, key):
         now = time.time()
+        if hasattr(self, 'daemon'):
+            self.daemon.last_activity_time = now
         with self._lock:
             char = self._key_char(key)
             self._total_keys += 1
@@ -276,6 +289,8 @@ class EnhancedCollector:
     # ── Mouse events ──────────────────────────────────────────────────────────
     def _on_move(self, x, y):
         now = time.time()
+        if hasattr(self, 'daemon'):
+            self.daemon.last_activity_time = now
         with self._lock:
             if self._last_mouse:
                 lx, ly, lt = self._last_mouse
@@ -309,7 +324,7 @@ class EnhancedCollector:
             self._last_scroll_t = now
 
     # ── Feature extraction ────────────────────────────────────────────────────
-    def get_features(self, blink_data=None):
+    def get_features(self, blink_data=None, voice_data=None):
         """Extract feature vector from current window. Resets collection."""
         import numpy as np
         with self._lock:
@@ -386,7 +401,8 @@ class EnhancedCollector:
             typing=typing, cursor=cursor,
             keyboard_raw=keyboard_raw, mouse_raw=mouse_raw,
             scroll_raw=scroll_raw, active_window=window,
-            blink=blink_data  # <--- Add this line
+            blink=blink_data,  # <--- Add this line
+            voice=voice_data
         )
         return fv, typing, cursor, keyboard_raw, window
 
@@ -402,10 +418,11 @@ def make_icon(color: str):
 
 # ── Main Daemon ───────────────────────────────────────────────────────────────
 class MindPrintDaemon:
-    ANALYSIS_INTERVAL = 30.0
+    ANALYSIS_INTERVAL  = 30.0
     HEARTBEAT_INTERVAL = 5.0
     ALERT_COOLDOWN     = 60.0
     LOCK_ON_LOCKED     = True
+    PROVISIONING_CYCLES = 20   # 20 × 30s = ~10 minutes of natural work
 
     def __init__(self, user_id: str, risk: str = "medium"):
         self.user_id   = user_id
@@ -413,6 +430,21 @@ class MindPrintDaemon:
         self.db        = Database(os.path.join(ROOT, "mindprint.db"))
         self.vault     = ProfileVault()
         self.collector = EnhancedCollector()
+        self.collector.daemon = self
+        self.last_activity_time = time.time()
+
+        latest = self.db.get_latest_profile(self.user_id)
+        if latest:
+            self.sample_count = latest.get("sample_count", 0)
+        else:
+            self.sample_count = 0
+
+        # ── Provisioning vs Enforcement mode ──────────────────────────────
+        # A user with 0 profiles (just enrolled via Web UI consent gate)
+        # enters PROVISIONING_MODE — silent baseline collection.
+        self._mode = "PROVISIONING" if latest is None else "ENFORCEMENT"
+        self._provisioning_vectors: list = []   # accumulates raw feature vectors
+        self._provisioning_cycles: int = 0      # completed collection cycles
 
         # Camera-based blink monitor with privacy toggle
         self.blink_monitor = BlinkMonitor()
@@ -421,6 +453,9 @@ class MindPrintDaemon:
         # Mic-based voice monitor
         self.voice_monitor = VoiceMonitor()
         self.voice_monitor.start()
+
+        # Dynamic Weighting Ensemble Scorer (1-second loop)
+        self.ensemble = EnsembleScorer()
 
         self.monitor:  Optional[ContinuousAuthMonitor] = None
         self.running   = False
@@ -434,6 +469,14 @@ class MindPrintDaemon:
             "pqc": self.vault.is_quantum_safe(),
             "lock_enabled": self.LOCK_ON_LOCKED,
             "features": {},
+            "ensemble_mode": "initializing",
+            "pipeline_scores": {},
+            "active_weights": {},
+            "trust_remaining": 1.0,
+            "ema_score": 0.0,
+            "face_detected": False,
+            "idle_duration_sec": 0.0,
+            "mode": "PROVISIONING" if latest is None else "ENFORCEMENT",
         }
 
     def _load_profile(self) -> Optional[MindPrint]:
@@ -460,30 +503,56 @@ class MindPrintDaemon:
         logger.info("=" * 58)
         logger.info("  MindPrint X Daemon (Sprint 1 — Context-Aware)")
         logger.info(f"  User     : {self.user_id}")
+        logger.info(f"  Mode     : {self._mode}")
         logger.info(f"  Risk     : {self.risk}")
         logger.info(f"  Features : 32-dim (dwell+bigram+tremor+scroll+context)")
         logger.info(f"  PQC      : {'✓ ML-KEM-1024 + ML-DSA-65' if self.vault.is_quantum_safe() else '⚠ Classical'}")
         logger.info(f"  Lock     : {'ENABLED' if self.LOCK_ON_LOCKED else 'disabled'}")
         logger.info("=" * 58)
 
-        mp = self._load_profile()
-        if not mp:
-            return
-
-        self.monitor = ContinuousAuthMonitor(self.user_id, mp, risk=self.risk)
-        self.monitor.on_state_change = self._on_state_change
         self.collector.start()
         self.running = True
-        self._write_status()
 
-        for name, fn in [
-            ("analysis",      self._analysis_loop),
-            ("heartbeat",     self._heartbeat_loop),
-            ("status-server", self._status_server),
-        ]:
-            t = threading.Thread(target=fn, daemon=True, name=name)
-            t.start()
-            logger.info(f"Thread started: {name}")
+        if self._mode == "PROVISIONING":
+            # ── PROVISIONING_MODE: no profile yet — collect baseline ──────
+            logger.info("▶ PROVISIONING_MODE — collecting baseline behavioral vectors")
+            self._status["state"] = "provisioning"
+            self._status["mode"]  = "PROVISIONING"
+            self._write_status()
+
+            # Start provisioning + support threads only (no analysis/ensemble)
+            for name, fn in [
+                ("provisioning", self._provisioning_loop),
+                ("heartbeat",    self._heartbeat_loop),
+                ("status-server",self._status_server),
+            ]:
+                t = threading.Thread(target=fn, daemon=True, name=name)
+                t.start()
+                logger.info(f"Thread started: {name}")
+        else:
+            # ── ENFORCEMENT_MODE: profile exists — normal continuous auth ─
+            mp = self._load_profile()
+            if not mp:
+                return
+
+            self.monitor = ContinuousAuthMonitor(self.user_id, mp, risk=self.risk)
+            self.monitor.on_state_change = self._on_state_change
+            self._status["state"] = "monitoring"
+            self._status["mode"]  = "ENFORCEMENT"
+            self._write_status()
+
+            # Bootstrap ensemble pipeline stats from loaded profile
+            self.ensemble.compute_pipeline_stats(self.monitor.mindprint)
+
+            for name, fn in [
+                ("analysis",      self._analysis_loop),
+                ("ensemble",      self._ensemble_loop),
+                ("heartbeat",     self._heartbeat_loop),
+                ("status-server", self._status_server),
+            ]:
+                t = threading.Thread(target=fn, daemon=True, name=name)
+                t.start()
+                logger.info(f"Thread started: {name}")
 
         if TRAY_OK:
             self._run_tray()
@@ -505,21 +574,171 @@ class MindPrintDaemon:
             try: self._tray.stop()
             except: pass
 
+    # ── Provisioning Loop (Core Training Phase) ───────────────────────────────
+    def _provisioning_loop(self):
+        """Core Training Phase: collect PROVISIONING_CYCLES natural behavioral
+        vectors, then train the initial One-Class SVM and transition to
+        ENFORCEMENT_MODE.  Counting pauses when no activity is detected
+        (indefinite extension until we have enough data)."""
+        import numpy as np
+        time.sleep(self.ANALYSIS_INTERVAL)  # let sensors settle
+
+        while self.running and self._provisioning_cycles < self.PROVISIONING_CYCLES:
+            try:
+                blink_data = self.blink_monitor.get_current_metrics()
+                voice_data = self.voice_monitor.get_current_metrics()
+                fv, typing, cursor, kb_raw, window = self.collector.get_features(
+                    blink_data=blink_data, voice_data=voice_data)
+
+                has_data = typing or cursor or kb_raw or blink_data or voice_data
+
+                if has_data:
+                    self._provisioning_vectors.append(fv)
+                    self._provisioning_cycles += 1
+                    logger.info(
+                        f"[PROVISIONING] Collected vector "
+                        f"{self._provisioning_cycles}/{self.PROVISIONING_CYCLES} "
+                        f"| Window='{(window or '')[:40]}'"
+                    )
+                    self._status.update({
+                        "state": "provisioning",
+                        "context": f"Training {self._provisioning_cycles}/{self.PROVISIONING_CYCLES}",
+                        "last_updated": now_iso(),
+                    })
+                    self._write_status()
+                else:
+                    logger.debug("[PROVISIONING] No activity — pausing count, waiting...")
+            except Exception as e:
+                logger.error(f"[PROVISIONING] Error: {e}", exc_info=True)
+
+            time.sleep(self.ANALYSIS_INTERVAL)
+
+        # All vectors collected — finalize
+        if self.running:
+            self._finalize_provisioning()
+
+    def _finalize_provisioning(self):
+        """Train the initial One-Class SVM from provisioning vectors,
+        seal the profile, save to DB, and transition to ENFORCEMENT_MODE."""
+        import numpy as np
+        logger.info("=" * 58)
+        logger.info("  PROVISIONING COMPLETE — Training initial SVM")
+        logger.info(f"  Vectors collected: {len(self._provisioning_vectors)}")
+        logger.info("=" * 58)
+
+        try:
+            # Build and train the MindPrint model
+            mindprint = MindPrint(self.user_id)
+            mindprint.enroll(self._provisioning_vectors)
+
+            # Seal profile with user's PQC keys
+            user = self.db.get_user(self.user_id)
+            sealed = self.vault.seal(
+                profile_data=mindprint.to_dict(),
+                kyber_public_key=user["kyber_public_key"],
+                dilithium_secret_key=user["dilithium_secret_key"],
+            )
+            version = self.db.save_profile(
+                self.user_id, sealed, len(self._provisioning_vectors))
+            self.sample_count = len(self._provisioning_vectors)
+
+            logger.info(f"Profile saved: v{version} | {self.sample_count} vectors")
+
+            # ── Transition to ENFORCEMENT_MODE ────────────────────────────
+            self._mode = "ENFORCEMENT"
+            self.monitor = ContinuousAuthMonitor(
+                self.user_id, mindprint, risk=self.risk)
+            self.monitor.on_state_change = self._on_state_change
+            self.ensemble.compute_pipeline_stats(mindprint)
+
+            self._status.update({
+                "state": "monitoring",
+                "mode":  "ENFORCEMENT",
+                "confidence": 50.0,
+                "context": "enforcement",
+                "last_updated": now_iso(),
+            })
+            self._write_status()
+
+            # Start enforcement threads
+            for name, fn in [
+                ("analysis", self._analysis_loop),
+                ("ensemble", self._ensemble_loop),
+            ]:
+                t = threading.Thread(target=fn, daemon=True, name=name)
+                t.start()
+                logger.info(f"Thread started: {name}")
+
+            logger.info("▶ ENFORCEMENT_MODE — continuous authentication active")
+
+            # Free provisioning memory
+            self._provisioning_vectors = []
+
+        except Exception as e:
+            logger.error(f"Provisioning finalization failed: {e}", exc_info=True)
+            self._status["state"] = "provisioning_failed"
+            self._write_status()
+
     def _analysis_loop(self):
         time.sleep(self.ANALYSIS_INTERVAL)
         while self.running:
             try:
+                # ── Idle gate: skip entire cycle when ensemble is idle ────
+                if self.ensemble.is_idle:
+                    logger.debug("Ensemble is idle — skipping 30s SVM cycle entirely")
+                    time.sleep(self.ANALYSIS_INTERVAL)
+                    continue
+
                 current_blink_data = self.blink_monitor.get_current_metrics()
                 current_voice_data = self.voice_monitor.get_current_metrics()
                 fv, typing, cursor, kb_raw, window = self.collector.get_features(blink_data=current_blink_data, voice_data=current_voice_data)
                 has_data = typing or cursor or kb_raw or current_blink_data or current_voice_data
-                if has_data:
+
+                if has_data and (typing or cursor):
+                    # Only run the full SVM cycle when the user is actively typing or moving the mouse
                     state = self.monitor.update(fv)
                     conf  = self.monitor.current_score
                     
-                    # 🚀 THE FIX: Bypass the Monitor's bouncer and force-feed the ML profile!
-                    if hasattr(self.monitor, 'mindprint'):
-                        self.monitor.mindprint.update(fv, conf)
+                    # Build sensor activity mask for dynamic masking
+                    active_mask = {
+                        "typing": bool(typing or kb_raw),
+                        "cursor": bool(cursor),
+                        "blink":  bool(current_blink_data),
+                        "voice":  bool(current_voice_data),
+                    }
+                    # Feed the ensemble scorer with per-pipeline scores (masked)
+                    self.ensemble.update_pipeline_scores(fv, active_pipelines=active_mask)
+
+                    # ── Dual-Threshold Anti-Poisoning Gate ──
+                    # Only refresh ensemble stats + persist profile when
+                    # confidence meets the ABSORPTION threshold (0.80).
+                    # Buffer zone (0.60–0.80): stay authenticated, skip absorption.
+                    ABS_T  = ContinuousAuthMonitor.ABSORPTION_THRESHOLD
+                    LOCK_T = ContinuousAuthMonitor.LOCK_THRESHOLD
+
+                    if hasattr(self.monitor, 'mindprint') and conf >= ABS_T:
+                        self.ensemble.compute_pipeline_stats(self.monitor.mindprint)
+                        self.sample_count += 1
+                        try:
+                            user = self.db.get_user(self.user_id)
+                            sealed = self.vault.seal(
+                                profile_data=self.monitor.mindprint.to_dict(),
+                                kyber_public_key=user["kyber_public_key"],
+                                dilithium_secret_key=user["dilithium_secret_key"],
+                            )
+                            self.db.save_profile(self.user_id, sealed, self.sample_count)
+                        except Exception as save_e:
+                            logger.error(f"Database Write Error: {save_e}")
+                    elif conf >= LOCK_T:
+                        logger.info(
+                            f"Score in buffer zone ({conf:.3f}) — "
+                            f"skipping profile absorption to prevent drift."
+                        )
+                    else:
+                        logger.warning(
+                            f"Score below LOCK threshold ({conf:.3f} < {LOCK_T}) — "
+                            f"skipping absorption, lock sequence expected."
+                        )
 
                     ctx   = detect_context(window)
                     ctx_name = {0.0:"focused",0.5:"casual",0.75:"browsing"}.get(ctx,"unknown")
@@ -529,29 +748,153 @@ class MindPrintDaemon:
                     )
                     self._update_status(state.value, conf, ctx_name)
                     self._security_action(state, conf)
+                elif has_data:
+                    # Sensor data present (blink/voice only) but no typing/cursor —
+                    # still feed ensemble pipeline scores but skip SVM retrain & save
+                    active_mask = {
+                        "typing": False,
+                        "cursor": False,
+                        "blink":  bool(current_blink_data),
+                        "voice":  bool(current_voice_data),
+                    }
+                    self.ensemble.update_pipeline_scores(fv, active_pipelines=active_mask)
+                    logger.debug("Blink/voice only — updated pipeline scores, skipped SVM retrain")
                 else:
                     logger.debug("Insufficient activity — skipping score")
             except Exception as e:
                 logger.error(f"Analysis error: {e}", exc_info=True)
             time.sleep(self.ANALYSIS_INTERVAL)
-    def _security_action(self, state: AuthState, conf: float):
+    # ── 1-Second Ensemble Loop ─────────────────────────────────────────────
+    def _ensemble_loop(self):
+        """1-second dynamic weighting ensemble loop.
+        Peeks at sensor activity (non-destructive), computes weighted
+        ensemble score, handles idle-state trust decay, and triggers
+        instant lock if face is lost."""
+        time.sleep(5.0)  # allow initial data to accumulate
+        while self.running:
+            try:
+                # ── 60-Second Absolute Idle Check ─────────────────────────────
+                idle_time = time.time() - getattr(self, 'last_activity_time', time.time())
+                idle_timeout = idle_time > 60.0
+
+                # ── Peek at sensor activity (no buffer reset) ─────────────
+                activity = self.collector.peek_activity()
+                typing_active = activity["typing"]
+                cursor_active = activity["cursor"]
+
+                # Voice: peek without consuming the latest metrics
+                voice_active = False
+                try:
+                    with self.voice_monitor.lock:
+                        voice_active = self.voice_monitor.latest_mfcc is not None
+                except Exception:
+                    pass
+
+                # Blink / Face: read directly from monitor
+                face_detected = getattr(self.blink_monitor, 'face_detected', False)
+                blink_active = face_detected and getattr(self.blink_monitor, 'blink_count', 0) > 0
+
+                # ── Ensemble score cycle ──────────────────────────────────
+                result = self.ensemble.score_cycle(
+                    typing_active=typing_active,
+                    cursor_active=cursor_active,
+                    voice_active=voice_active,
+                    blink_active=blink_active,
+                    face_detected=face_detected,
+                )
+
+                # ── Update daemon status with ensemble data ───────────────
+                self._status.update({
+                    "confidence":       round(result["final_score"] * 100, 1),
+                    "ensemble_mode":    result["mode"],
+                    "pipeline_scores":  result["pipeline_scores"],
+                    "active_weights":   result["active_weights"],
+                    "trust_remaining":  result["trust_remaining"],
+                    "ema_score":        result["final_score"],
+                    "face_detected":    result["face_detected"],
+                    "idle_duration_sec": result["idle_duration_sec"],
+                })
+
+                # ── Hysteresis Buffer & Override ──────────────────────────
+                final_score = result["final_score"]
+                spike_detected = result.get("force_lock", False)
+
+                if not hasattr(self, '_spike_count'):
+                    self._spike_count = 0
+
+                # 3. Lock Override: High confidence suppresses noise
+                if final_score > 0.65:
+                    spike_detected = False
+
+                # 2. Hysteresis Buffer
+                if spike_detected:
+                    self._spike_count += 1
+                else:
+                    self._spike_count = max(0, self._spike_count - 1)
+
+                is_spike_lock = (self._spike_count >= 5)
+
+                # ── Centralized Security Evaluation ───────────────────────
+                if self.monitor:
+                    force_lock_flag = is_spike_lock or idle_timeout or (final_score <= 0.0 and getattr(self.ensemble, 'is_idle', False))
+                    self._security_action(self.monitor.state, final_score, force_lock=force_lock_flag)
+
+            except Exception as e:
+                logger.error(f"Ensemble loop error: {e}", exc_info=True)
+
+            time.sleep(1.0)
+
+    def _security_action(self, state: AuthState, conf: float, force_lock: bool = False):
         now = time.time()
+
+        # ── Auto-Unlock / Recovery Logic ─────────────────────────────────
+        if conf > 0.65:
+            self._recovery_cycles = getattr(self, '_recovery_cycles', 0) + 1
+            if self._recovery_cycles >= 3 and self.monitor and self.monitor.state == AuthState.LOCKED:
+                logger.info(f"🟢 RECOVERY: Score stabilized at {conf:.3f}. Unlocking.")
+                self.monitor.force_authenticate()
+                self._status["state"] = "authenticated"
+                state = AuthState.AUTHENTICATED
+        else:
+            self._recovery_cycles = 0
+
+        # ── High-Sensitivity / Force Lock Trigger ────────────────────────
+        if force_lock:
+            if self.monitor and self.monitor.state != AuthState.LOCKED:
+                self.monitor.force_lock("Threat Detected or Absolute Idle")
+            state = AuthState.LOCKED
+
+        # ── LOCKED: lock workstation IMMEDIATELY, before anything else ────
+        if state == AuthState.LOCKED:
+            if now - getattr(self, '_last_lock_action', 0) > 10:  # Prevent 1s spam
+                if self.LOCK_ON_LOCKED:
+                    lock_windows_session()
+                logger.warning(f"⚠ THREAT DETECTED — score={conf:.3f} — WORKSTATION LOCKED")
+                self._last_alert = now
+                self._last_lock_action = now
+                self._status["state"] = "locked"
+                
+                # Reset idle timer so we don't spam 60s idle locks indefinitely
+                self.last_activity_time = now
+                try:
+                    self.db.log_auth_event(
+                        self.user_id, "daemon", "locked",
+                        conf, False, anomaly_flags=["THREAT_DETECTED"])
+                except Exception as log_err:
+                    logger.error(f"Lock event log failed (lock still executed): {log_err}")
+            return
+
+        # ── All other states respect the cooldown timer ──────────────────
         if now - self._last_alert < self.ALERT_COOLDOWN:
             return
-        if state == AuthState.LOCKED:
-            logger.warning(f"⚠ THREAT DETECTED — score={conf:.3f}")
-            self._last_alert = now
-            self.db.log_event(self.user_id, "daemon", "locked",
-                              conf, False, flags=["THREAT_DETECTED"])
-            if self.LOCK_ON_LOCKED:
-                lock_windows_session()
-        elif state == AuthState.CHALLENGED:
+
+        if state == AuthState.CHALLENGED:
             elapsed = now - self.monitor.state_entry_time
             if elapsed > 60:
                 logger.warning(f"⚠ CHALLENGE TIMEOUT {elapsed:.0f}s — score={conf:.3f}")
                 self._last_alert = now
                 self.db.log_auth_event(self.user_id, "daemon", "challenged",
-                                  conf, False, flags=["CHALLENGE_TIMEOUT"])
+                                  conf, False, anomaly_flags=["CHALLENGE_TIMEOUT"])
         elif state == AuthState.DEGRADED:
             logger.warning(f"⚠ DEGRADED — score={conf:.3f}")
             self._last_alert = now

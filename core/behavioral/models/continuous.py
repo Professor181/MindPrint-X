@@ -40,6 +40,13 @@ class ContinuousAuthMonitor:
     CHALLENGED_TIMEOUT = 300.0
     MIN_SAMPLES_FOR_DROP = 5 # Prevent startup noise from causing locks
 
+    # ── Dual-Threshold Anti-Poisoning Gate ─────────────────────────────────
+    # LOCK_THRESHOLD:       Below this → impostor, trigger lock sequence
+    # ABSORPTION_THRESHOLD: At or above this → safe to update profile
+    # Buffer zone (between): stay authenticated but do NOT absorb data
+    LOCK_THRESHOLD       = 0.60
+    ABSORPTION_THRESHOLD = 0.80
+
     def __init__(self, user_id: str, mindprint, risk: str = "medium"):
         self.user_id = user_id
         self.mindprint = mindprint
@@ -96,6 +103,22 @@ class ContinuousAuthMonitor:
         new = self._evaluate()
         if new != self.state:
             self._transition(new)
+
+        # ── Dual-Threshold Anti-Poisoning Gate ──────────────────────────
+        # Prevents concept drift by only absorbing high-confidence data.
+        if self.current_score >= self.ABSORPTION_THRESHOLD:
+            # High confidence — safe to absorb into profile
+            if hasattr(self.mindprint, 'update'):
+                self.mindprint.update(feature_vector, self.current_score)
+        elif self.current_score >= self.LOCK_THRESHOLD:
+            # Buffer zone — authenticated but NOT absorbing
+            logger.info(
+                f"[{self.user_id}] Score in buffer zone "
+                f"({self.current_score:.3f}) — skipping profile "
+                f"absorption to prevent drift."
+            )
+        # Below LOCK_THRESHOLD: handled by _evaluate() → LOCKED transition
+
         return self.state
 
     def _evaluate(self) -> AuthState:

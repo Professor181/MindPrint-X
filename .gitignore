@@ -1,18 +1,22 @@
-# Virtual Environment (The most important one)
+# Environments
 mp_env/
 
-# Python internals
+# Python Internals
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 
-# MindPrint X Data & Logs (Keep your personal data off GitHub)
+# Databases & Biometric Data (Explicit Blocks)
+mindprint.db
 *.db
 *.db-wal
 *.db-shm
-*.log
 mindprint_data.csv
+
+# Logs & Secrets
+*.log
+.env
 
 # Libraries & IDEs
 liboqs/
