@@ -120,33 +120,74 @@ While this repository represents the functional prototype, the architecture is d
 
 ---
 
-## Quick Start
+## Deployment & Quick Start
 
-### 1. Install dependencies
+MindPrint X has two deployable tiers: the **hosted control plane** (Flask server + dashboard + browser demo) and the **endpoint agent** (Windows daemon that collects biometrics and enforces session locks). You can try the full product with just the hosted tier — no install required.
 
-```bash
-pip install -r requirements.txt
+### Tier 1 — Hosted demo (no install, ~2 minutes)
 
+The web app is already deployed at **https://mindprint-x.onrender.com** (Render free tier — expect a ~30–60s cold start on first visit).
+
+1. Open **`/demo`** — the live impostor-detection demo.
+2. In the **ENROLL A PROFILE** panel, enter a username, type each phrase naturally in the OWNER panel, click **+ Add Sample** after each (6+ samples), then **Train Profile**. This trains a real One-Class SVM on your typing biometrics — no software install.
+3. Type as OWNER → high score, green PASS. Hand the keyboard to someone else → low score, red BLOCKED. The side-by-side view shows keystroke timing fingerprints diverging.
+4. Open **`/dashboard`** for the live security dashboard, **`/quantum-demo`** for the post-quantum crypto walkthrough.
+
+To deploy your own instance: connect this repo to [Render](https://render.com) via **New → Blueprint** (reads `render.yaml` automatically) or a Web Service with build command `pip install -r requirements.txt` and start command `gunicorn api.server:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120`. Any Python host works (Railway, Fly.io, a VPS — `deploy/systemd/mindprint.service` is included for Linux).
+
+### Tier 2 — Endpoint agent (Windows, full continuous auth)
+
+The daemon is the actual product: it collects keystroke dynamics, mouse micro-tremor, scroll behavior, blink rate (webcam), and voice (mic), then **locks the workstation** on anomaly detection. It must run on the protected machine — it cannot be hosted.
+
+**Requirements:** Windows 10/11, Python 3.11–3.12, ~3 GB disk for ML deps.
+
+```powershell
+# 1. Clone and install endpoint dependencies
+cd MindPrint-X
+git clone https://github.com/Professor181/MindPrint-X.git
+cd MindPrint-X
+python -m venv mp_env
+.\mp_env\Scripts\Activate.ps1
+pip install -r requirements-daemon.txt
+
+# 2. Point the agent at the hosted dashboard (optional but recommended)
+setx MINDPRINT_SERVER_URL "https://mindprint-x.onrender.com"
+# (open a new terminal after setx for it to take effect)
+
+# 3. Start the local API and enroll your baseline
+python run.py            # terminal 1 — http://127.0.0.1:5000
+python run.py daemon     # terminal 2 — provisioning mode (~10 min of natural use)
 ```
 
-### 2. Install Post-Quantum Crypto (Required for full security)
+Visit `http://127.0.0.1:5000/enroll`, create a user, and use the machine normally. The daemon silently collects ~20 behavioral vectors over ~10 minutes, trains the One-Class SVM baseline, then switches to **ENFORCEMENT mode** — continuous scoring every 30s with dual-threshold hysteresis and fail-closed locking. Your live status streams to the hosted dashboard at `/api/agent/status`.
 
-*Install liboqs C library first — see [https://github.com/open-quantum-safe/liboqs*](https://github.com/open-quantum-safe/liboqs)
+**Useful flags:** `python run.py daemon --user NAME --no-lock` (alert only, no screen lock — use while testing), `--install-startup` / `--uninstall-startup` (Windows autostart via registry).
+
+### Tier 3 — Post-quantum crypto (optional)
+
+Profiles are sealed with Kyber1024 + AES-256-GCM + Dilithium3 when `liboqs` is available, falling back to X25519 + Ed25519 otherwise. To enable the quantum-safe path on an endpoint:
 
 ```bash
+# Install liboqs C library first — https://github.com/open-quantum-safe/liboqs
 pip install liboqs-python
-
 ```
 
-### 3. Run the Engine
+The dashboard's `/api/stats` and `/quantum-demo` pages show which mode is active.
+
+---
+
+## Local development
 
 ```bash
-cd mindprint_x
-python api/server.py
-
+pip install -r requirements.txt   # server/dashboard deps
+# add requirements-daemon.txt only on machines running the endpoint agent
+python run.py                     # server on http://127.0.0.1:5000
+python run.py daemon              # background agent (Windows)
+python run.py migrate             # migrate legacy JSON profiles to SQLite
+pytest                            # test suite
 ```
 
-Open [http://127.0.0.1:5000](http://127.0.0.1:5000) to view the Master Security Dashboard.
+Environment variables: `MINDPRINT_SECRET` (Flask session secret — set a fixed value in production), `MINDPRINT_DB` (SQLite path), `MINDPRINT_SERVER_URL` (agent → dashboard endpoint).
 
 ---
 
