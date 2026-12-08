@@ -17,6 +17,8 @@ mindprint_data.csv
 # Logs & Secrets
 *.log
 .env
+mindprint_daemon_status.json
+.DS_Store
 
 # Libraries & IDEs
 liboqs/
