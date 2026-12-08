@@ -159,6 +159,31 @@ class Database:
             rows = conn.execute("SELECT id FROM users ORDER BY created_at").fetchall()
         return [r[0] for r in rows]
 
+    # ── System Config (key-value store, e.g. agent status reports) ────────────
+
+    def set_config(self, key: str, value: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO system_config (key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (key, value)
+            )
+
+    def get_config(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM system_config WHERE key = ?", (key,)
+            ).fetchone()
+        return row[0] if row else default
+
+    def list_config(self, prefix: str = "") -> Dict[str, str]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM system_config WHERE key LIKE ?",
+                (prefix + "%",)
+            ).fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
     # ── Profiles ──────────────────────────────────────────────────────────────
 
     def save_profile(self, user_id: str, sealed_blob: Dict, sample_count: int) -> int:

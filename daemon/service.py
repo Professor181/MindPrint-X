@@ -928,9 +928,32 @@ class MindPrintDaemon:
             pass
 
     def _heartbeat_loop(self):
+        server_url = os.environ.get(
+            "MINDPRINT_SERVER_URL", "http://127.0.0.1:5000").rstrip("/")
         while self.running:
             self._write_status()
+            self._report_status(server_url)
             time.sleep(self.HEARTBEAT_INTERVAL)
+
+    def _report_status(self, server_url: str):
+        """Push live status to the dashboard server (local or hosted).
+        Set MINDPRINT_SERVER_URL to the deployed URL, e.g.
+        https://mindprint-x.onrender.com — leave default for localhost."""
+        if not server_url:
+            return
+        try:
+            import urllib.request
+            payload = dict(self._status)
+            payload["reported_at"] = now_iso()
+            req = urllib.request.Request(
+                f"{server_url}/api/agent/status",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=5)
+        except Exception as e:
+            logger.debug(f"Status report to {server_url} failed: {e}")
 
     def _status_server(self):
         from http.server import HTTPServer, BaseHTTPRequestHandler

@@ -271,6 +271,32 @@ textarea::placeholder { color:var(--text2); }
 }
 .phrase-btn:hover, .phrase-btn.active { border-color:var(--blue); color:var(--blue); background:rgba(0,180,216,0.08); }
 .phrase-label { font-size:12px; color:var(--text2); font-weight:700; }
+
+/* ── ENROLL PANEL ── */
+.enroll-panel {
+  background:var(--card); border:1px solid var(--border); border-radius:12px;
+  padding:20px 24px;
+}
+.enroll-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; flex-wrap:wrap; gap:8px; }
+.enroll-title { font-size:15px; font-weight:800; color:var(--blue); letter-spacing:1px; }
+.enroll-sub { font-size:12px; color:var(--text2); margin-top:3px; }
+.enroll-progress { font-family:var(--mono); font-size:12px; color:var(--purple); font-weight:700; }
+.enroll-row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+.enroll-row input[type=text] {
+  background:var(--card2); border:1px solid var(--border); color:var(--text);
+  padding:10px 14px; border-radius:8px; font-size:14px; font-family:var(--sans);
+  min-width:220px; outline:none;
+}
+.enroll-row input[type=text]:focus { border-color:var(--blue); }
+.btn-add-sample, .btn-train {
+  padding:10px 20px; border-radius:8px; border:none; font-size:13px; font-weight:700;
+  cursor:pointer; font-family:var(--sans); transition:all .2s;
+}
+.btn-add-sample { background:var(--card2); color:var(--green); border:1px solid rgba(0,255,136,.35); }
+.btn-add-sample:hover { border-color:var(--green); background:rgba(0,255,136,.08); }
+.btn-train { background:var(--blue); color:#000; }
+.btn-train:disabled { opacity:.4; cursor:not-allowed; }
+.enroll-msg { margin-top:10px; font-size:13px; font-weight:600; min-height:18px; }
 </style>
 </head>
 <body>
@@ -314,6 +340,23 @@ textarea::placeholder { color:var(--text2); }
   <!-- Phrase selector -->
   <div class="phrase-selector">
     <span class="phrase-label">Test phrase:</span>
+  </div>
+
+  <!-- Enrollment panel — browser-based, no daemon required -->
+  <div class="enroll-panel" style="grid-column:1/-1">
+    <div class="enroll-header">
+      <div>
+        <div class="enroll-title">ENROLL A PROFILE</div>
+        <div class="enroll-sub">Type each phrase naturally in the OWNER panel, then click "+ Add Sample". Collect 6+ samples and train — no software install needed.</div>
+      </div>
+      <div class="enroll-progress" id="enrollProgress">0 / 6 samples</div>
+    </div>
+    <div class="enroll-row">
+      <input type="text" id="enrollUserId" placeholder="Username (e.g. your name)" maxlength="32">
+      <button class="btn-add-sample" onclick="addEnrollSample()">+ Add Sample</button>
+      <button class="btn-train" id="enrollTrainBtn" onclick="trainProfile()" disabled>Train Profile</button>
+    </div>
+    <div class="enroll-msg" id="enrollMsg"></div>
   </div>
 
   <!-- OWNER PANEL -->
@@ -662,17 +705,15 @@ function resetPanel(side) {
 }
 
 // ═══════════════════════════════════════════════════════════
-//  ANALYZE
+//  SHARED METRICS (analyze + enrollment)
 // ═══════════════════════════════════════════════════════════
-async function analyze(side) {
-  if (!selectedUser) { alert('Select an enrolled user first'); return; }
-
+function computeMetrics(side) {
   const p   = panels[side];
   const inp = p.input;
   const txt = inp.value.trim();
   const elapsed = p.startTime ? (Date.now() - p.startTime) / 1000 : 10;
   const words   = txt.split(/\s+/).filter(Boolean).length;
-  const wpm     = (words / (elapsed/60));
+  const wpm     = words / (elapsed/60);
 
   const ref  = currentPhrase.toLowerCase().replace(/[^a-z\s]/g,'');
   const typed= txt.toLowerCase().replace(/[^a-z\s]/g,'');
@@ -681,14 +722,12 @@ async function analyze(side) {
   for(let i=0;i<minLen;i++) if(typed[i]===ref[i]) correct++;
   const acc = minLen>0 ? correct/minLen*100 : 90;
 
-  const btn = document.getElementById(side+'Btn');
-  btn.disabled=true;
-  btn.textContent='⏳ Analyzing...';
+  return { p, elapsed, wpm, acc };
+}
 
-  const payload = {
-    user_id:      selectedUser,
-    is_impostor:  side==='impostor',
-    session_id:   'demo_' + Date.now(),
+function buildSamplePayload(side) {
+  const { p, elapsed, wpm, acc } = computeMetrics(side);
+  return {
     typing: {
       wpm:        Math.round(wpm),
       accuracy:   Math.round(acc),
@@ -703,6 +742,86 @@ async function analyze(side) {
       pauses_per_min: 0,
       error_correction_ms: 300,
     },
+  };
+}
+
+// ═══════════════════════════════════════════════════════════
+//  BROWSER ENROLLMENT (cloud mode — no daemon needed)
+// ═══════════════════════════════════════════════════════════
+const ENROLL_MIN = 6;
+let enrollSamples = [];
+
+function addEnrollSample() {
+  const p = panels.owner;
+  if (p.totalKeys < 10) { alert('Type the phrase in the OWNER panel first'); return; }
+  enrollSamples.push(buildSamplePayload('owner'));
+  resetPanel('owner');
+  updateEnrollUI();
+}
+
+function updateEnrollUI() {
+  document.getElementById('enrollProgress').textContent =
+    `${enrollSamples.length} / ${ENROLL_MIN} samples`;
+  document.getElementById('enrollTrainBtn').disabled = enrollSamples.length < ENROLL_MIN;
+}
+
+function enrollMsg(text, color) {
+  const el = document.getElementById('enrollMsg');
+  el.textContent = text;
+  el.style.color = color || 'var(--text2)';
+}
+
+async function trainProfile() {
+  const user_id = (document.getElementById('enrollUserId').value || '').trim() || 'demo_user';
+  const btn = document.getElementById('enrollTrainBtn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Training...';
+  enrollMsg('Training One-Class SVM on ' + enrollSamples.length + ' samples...');
+
+  try {
+    const r = await fetch('/api/demo/enroll', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ user_id, samples: enrollSamples }),
+    });
+    const d = await r.json();
+
+    if (!d.success) {
+      enrollMsg('✗ ' + d.message, 'var(--red)');
+    } else {
+      enrollMsg('✓ Profile trained for "' + d.user_id + '" — ' + d.samples +
+                ' samples · ' + (d.security || ''), 'var(--green)');
+      await loadUsers();
+      selectedUser = d.user_id;
+      document.getElementById('userSelect').value = d.user_id;
+      enrollSamples = [];
+      updateEnrollUI();
+    }
+  } catch (e) {
+    enrollMsg('✗ ' + e.message, 'var(--red)');
+  }
+  btn.disabled = enrollSamples.length < ENROLL_MIN;
+  btn.textContent = 'Train Profile';
+}
+
+// ═══════════════════════════════════════════════════════════
+//  ANALYZE
+// ═══════════════════════════════════════════════════════════
+async function analyze(side) {
+  if (!selectedUser) { alert('Select an enrolled user first — or enroll one above'); return; }
+
+  const p   = panels[side];
+  const { elapsed, wpm, acc } = computeMetrics(side);
+
+  const btn = document.getElementById(side+'Btn');
+  btn.disabled=true;
+  btn.textContent='⏳ Analyzing...';
+
+  const payload = {
+    user_id:      selectedUser,
+    is_impostor:  side==='impostor',
+    session_id:   'demo_' + Date.now(),
+    ...buildSamplePayload(side),
   };
 
   try {

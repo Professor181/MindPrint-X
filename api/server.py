@@ -51,6 +51,30 @@ vault = ProfileVault()
 # In-memory session monitors (user_id → ContinuousAuthMonitor)
 _active_monitors: Dict[str, ContinuousAuthMonitor] = {}
 
+# Latest status reported by endpoint daemons (user_id → status payload).
+# Persisted to system_config so it survives restarts.
+AGENT_STATUS_PREFIX = "agent_status:"
+_agent_status: Dict[str, Dict[str, Any]] = {}
+
+def _persist_agent_status(user_id: str, payload: Dict[str, Any]) -> None:
+    _agent_status[user_id] = payload
+    try:
+        db.set_config(AGENT_STATUS_PREFIX + user_id, json.dumps(payload))
+    except Exception:
+        pass
+
+def _load_agent_statuses() -> None:
+    try:
+        for key, raw in db.list_config(AGENT_STATUS_PREFIX).items():
+            try:
+                _agent_status[key[len(AGENT_STATUS_PREFIX):]] = json.loads(raw)
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning(f"Could not load agent statuses: {e}")
+
+_load_agent_statuses()
+
 AUTH_THRESHOLD = 0.60  # Sprint 1: higher sensitivity threshold
 
 # ── Global error handlers — always return JSON, never HTML ───────────────────
@@ -437,6 +461,10 @@ def dashboard_live():
 
     daemon_status["modality_scores"] = modality_scores
 
+    # Prefer live status pushed by an endpoint daemon over the local file
+    if user_id and user_id in _agent_status:
+        daemon_status = _agent_status[user_id]
+
     # Monitor status
     monitor_status = {}
     if user_id and user_id in _active_monitors:
@@ -614,3 +642,96 @@ def demo_users():
         return jsonify({"users": users})
     except Exception as e:
         return jsonify({"users": [], "error": str(e)})
+
+
+# ── Browser-based enrollment (cloud demo mode) ───────────────────────────────
+
+DEMO_MIN_SAMPLES = 6  # matches MindPrint.MIN_SAMPLES_FOR_SVM
+
+@app.route("/api/demo/enroll", methods=["POST"])
+def demo_enroll():
+    """
+    Train a MindPrint profile from browser-collected typing samples.
+    Lets judges/users enroll via the web demo without the endpoint daemon.
+    """
+    try:
+        data = request.json or {}
+        user_id = (data.get("user_id") or "").strip()
+        samples = data.get("samples") or []
+
+        if not user_id:
+            return jsonify({"success": False, "message": "user_id required"}), 400
+        if len(samples) < DEMO_MIN_SAMPLES:
+            return jsonify({"success": False,
+                            "message": f"Need at least {DEMO_MIN_SAMPLES} samples, got {len(samples)}"}), 400
+
+        # Register user keys if this is a new profile
+        if not db.user_exists(user_id):
+            keys = vault.generate_user_keys()
+            db.create_user(
+                user_id=user_id,
+                kyber_public=keys["kyber_public"],
+                kyber_secret=keys["kyber_secret"],
+                dilithium_public=keys["dilithium_public"],
+                dilithium_secret=keys["dilithium_secret"],
+            )
+
+        # Build feature vectors from raw browser samples
+        vectors = []
+        for s in samples:
+            fv = extract_features(
+                typing=s.get("typing"),
+                cursor=s.get("cursor"),
+                keyboard_raw=s.get("keyboard_raw"),
+            )
+            vectors.append(fv)
+
+        mindprint = MindPrint(user_id)
+        mindprint.enroll(vectors)
+
+        user = db.get_user(user_id)
+        sealed = vault.seal(
+            profile_data=mindprint.to_dict(),
+            kyber_public_key=user["kyber_public_key"],
+            dilithium_secret_key=user["dilithium_secret_key"],
+        )
+        version = db.save_profile(user_id, sealed, len(vectors))
+
+        logger.info(f"Browser enrollment: {user_id} | {len(vectors)} vectors | v{version}")
+
+        return jsonify({
+            "success": True,
+            "user_id": user_id,
+            "samples": len(vectors),
+            "version": version,
+            "security": "quantum-safe" if vault.is_quantum_safe() else "classical",
+            "message": f"Profile trained on {len(vectors)} typing samples",
+        })
+    except Exception as e:
+        logger.exception(f"Demo enroll error: {e}")
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+# ── Endpoint agent status ingest ─────────────────────────────────────────────
+
+@app.route("/api/agent/status", methods=["POST"])
+def agent_status_ingest():
+    """Receive live status heartbeat from an endpoint daemon."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        user_id = (data.get("user_id") or "").strip()
+        if not user_id:
+            return jsonify({"success": False, "message": "user_id required"}), 400
+        _persist_agent_status(user_id, data)
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+@app.route("/api/agent/status", methods=["GET"])
+def agent_status_get():
+    """Query latest agent status (all agents, or one via ?user_id=)."""
+    user_id = request.args.get("user_id", "")
+    if user_id:
+        return jsonify(_agent_status.get(user_id,
+                                        {"state": "inactive", "user_id": user_id}))
+    return jsonify({"agents": _agent_status})
