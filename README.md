@@ -7,6 +7,12 @@ Version 7.0 — Enterprise Prototype
 
 ---
 
+## 🚀 [Live Demo — mindprint-x.onrender.com](https://mindprint-x.onrender.com/demo)
+
+**Try it instantly — no install required.** Open the demo, enroll your typing profile in ~30 seconds, then watch the impostor-detection score diverge in real time. Full setup instructions for the endpoint agent are in [Deployment & Quick Start](#deployment--quick-start) below.
+
+---
+
 ## What Is MindPrint X?
 
 MindPrint X shifts endpoint security from "Point-in-Time" to **Continuous Zero-Trust**. It authenticates users by recognizing *how* they interact with a computer — their typing rhythm, mouse movement style, blink patterns, and facial geometry — rather than relying on static passwords that are useless the moment a user steps away from an unlocked machine.
